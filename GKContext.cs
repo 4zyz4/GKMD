@@ -31,6 +31,14 @@ public sealed class GKContext : IDisposable
 {
     private readonly object _lock = new();
     private readonly Dictionary<int, GKController> _controllers = new();
+    // Indices claimed by a create that is still attaching. The index must be
+    // reserved before the slow USB/IP attach, not inserted after it: two
+    // concurrent creates would otherwise both pick the same first free
+    // index, register the same busid "1-N", and the later attach fails
+    // ST_DEV_BUSY (0xE1020002) -- and its cleanup detaches the winner's
+    // device too. Released once the controller is in _controllers or the
+    // create threw.
+    private readonly HashSet<int> _reservedIndices = new();
     private readonly List<GKProfile> _profiles = new();
     private readonly Dictionary<string, GKProfile> _profilesById = new(StringComparer.OrdinalIgnoreCase);
     private bool _disposed;
@@ -216,10 +224,18 @@ public sealed class GKContext : IDisposable
         lock (_lock)
         {
             index = 0;
-            while (_controllers.ContainsKey(index)) index++;
+            while (_controllers.ContainsKey(index) || _reservedIndices.Contains(index)) index++;
+            _reservedIndices.Add(index);
         }
 
-        return CreateUsbipController(index, profile);
+        try
+        {
+            return CreateUsbipController(index, profile);
+        }
+        finally
+        {
+            lock (_lock) _reservedIndices.Remove(index);
+        }
     }
 
     // The USB/IP create path. The backend's device emulator pre-creates the
@@ -261,12 +277,20 @@ public sealed class GKContext : IDisposable
 
         lock (_lock)
         {
-            if (_controllers.ContainsKey(index))
+            if (_controllers.ContainsKey(index) || _reservedIndices.Contains(index))
                 throw new InvalidOperationException(
                     $"Controller index {index} is already in use. Dispose the existing controller first.");
+            _reservedIndices.Add(index);
         }
 
-        return CreateUsbipController(index, profile);
+        try
+        {
+            return CreateUsbipController(index, profile);
+        }
+        finally
+        {
+            lock (_lock) _reservedIndices.Remove(index);
+        }
     }
 
     /// <summary>All currently-live controllers owned by this context.</summary>
