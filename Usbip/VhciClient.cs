@@ -193,6 +193,11 @@ internal static partial class VhciClient
     public static int Attach(string host, int port, string busid,
                              UsbipReceiveMode receiveMode = UsbipReceiveMode.LowLatency)
     {
+        // A program killed inside an earlier attach's handshake holds the
+        // host controller's attach path until its connection ends, and this
+        // request would wait behind it. End those connections first so the
+        // request returns instead of hanging (TcpConnectionOwner).
+        EndAttachesOfExitedPrograms();
         using var h = Open();
         var layout = Probe(h.Handle, out _, out _);
         var buf = new byte[layout.PluginSize];
@@ -211,6 +216,13 @@ internal static partial class VhciClient
             throw new InvalidOperationException($"usbip-win2 attach of {busid} returned port {vhciPort}.");
         return vhciPort;
     }
+
+    /// <summary>End the host controller's connections to GKMD ports of
+    /// programs that have exited, so their attach requests return
+    /// (<see cref="TcpConnectionOwner.EndConnectionsToExitedServers"/>).
+    /// Never throws.</summary>
+    private static void EndAttachesOfExitedPrograms() =>
+        TcpConnectionOwner.EndConnectionsToExitedServers(UsbipBackend.IsOurPort);
 
     /// <summary>Detach the device on a vhci port. portOrZero &lt;= 0
     /// detaches every imported device (used only by explicit cleanup);

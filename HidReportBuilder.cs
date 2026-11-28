@@ -17,6 +17,11 @@ public class HidReportBuilder
         int ReportCount = 1);
 
     public byte InputReportId { get; private set; }
+    /// <summary>True when the report descriptor declares any Report ID
+    /// (0x85) item, so every report on the wire starts with one. A
+    /// descriptor with none passes output reports through whole, with
+    /// report ID 0, as the UMDF2 driver does.</summary>
+    public bool UsesReportIds { get; private set; }
     public int InputReportBitSize { get; private set; }
     public int InputReportByteSize => (InputReportBitSize + 7) / 8 + (InputReportId != 0 ? 1 : 0);
     public List<InputField> InputFields { get; } = new();
@@ -428,7 +433,7 @@ public class HidReportBuilder
                         case 1: logicalMin = signedValue; break;          // Logical Min
                         case 2: logicalMax = (logicalMin >= 0 && signedValue < 0) ? value : signedValue; break; // Logical Max (unsigned if min>=0)
                         case 7: reportSize = value; break;                // Report Size
-                        case 8: reportId = (byte)value; break;            // Report ID
+                        case 8: reportId = (byte)value; UsesReportIds = true; break; // Report ID
                         case 9: reportCount = value; break;               // Report Count
                     }
                     break;
@@ -971,7 +976,7 @@ public class HidReportBuilder
 
     }
 
-    static void WriteBits(byte[] buffer, int bitOffset, int bitSize, int value)
+    internal static void WriteBits(byte[] buffer, int bitOffset, int bitSize, int value)
     {
         // T27-2 — fast path for byte-aligned, byte-multiple fields. The vast
         // majority of HID descriptor fields fit this case: 8-bit triggers/

@@ -2,7 +2,8 @@
 
 [English](README.md) | **简体中文**
 
-GKMD 是一个独立的虚拟 USB 游戏控制器引擎（以 NativeAOT 共享库分发），通过虚拟主机控制器（vHCI）
+GKMD 是 **[HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) 的纯 USB/IP 版本**，
+并且同时支持 Linux。它只保留 USB/IP 一种传输后端，以 NativeAOT 共享库分发，通过虚拟主机控制器（vHCI）
 在用户态模拟 USB 设备：Windows 上使用
 [usbip-win2](https://github.com/vadimgrn/usbip-win2)，Linux 上使用主线内核自带的
 `vhci_hcd`。两者都会向内核上层的 HID / XInput / DirectInput / SDL / Gamepad API
@@ -45,10 +46,12 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 
 - 上游项目：https://github.com/hifihedgehog/HIDMaestro
 - 来源版本：`v1.5.1`
-- **对比的上游基线：`v2.1.0`**（2026-10-27），API 与行为的对比以其为准。2.0 已把设备行为迁到 JSON profile +
+- **对比的上游基线：`v2.4.1`**（2026-11-27），API 与行为的对比以其为准。2.0 已把设备行为迁到 JSON profile +
   编译程序，并带有 identity key、传输自动安装、卸载、VR 与 ARM64 载荷；2.1.0 重做了帧投递（每帧只到一次、按序、
   高负载下也不丢），让 Xbox 360 家族在系统睡眠后仍存活，提高驱动宿主进程与设备时钟的优先级，把 profile 对象改为
-  快照返回，并削减 SDK、驱动与 USB/IP 传输中每帧的工作量。公开 API 在 2.0 已改动，1.x 程序必须迁移到 2.0。
+  快照返回，并削减 SDK、驱动与 USB/IP 传输中每帧的工作量。2.2.0–2.4.1 又把普通 profile 全部迁到 USB/IP 后端，
+  新增 XUSB / GIP 设备函数、PID 块与 USB 记录账本、usbip-win2 根集线器过滤器、64 字节以上的 feature 应答与
+  1024 字节的宽帧通道。公开 API 在 2.0 已改动，1.x 程序必须迁移到 2.0。
 - 上游许可：MIT License（见 `LICENSE`，GKMD 保留原始版权声明）
 - 命名空间：`HIDMaestro` / `HIDMaestro.Internal` / `HIDMaestro.Internal.Usbip`
   → `GKMD` / `GKMD.Internal` / `GKMD.Internal.Usbip`
@@ -58,9 +61,10 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
   → `Global\GKMD*`、`GKMD_TIMEOUT_SCALE`、`HKLM\SOFTWARE\GKMD*`
 
 > 注意：GKMD 是 GKME 项目内长期演进后的驱动分支的独立化产物，**不是** HIDMaestro 1.5.1 的
-> 逐行精简单文件拷贝。本文档除特别标注「1.5.1 基线」的行外，均以**最新上游 v2.1.0** 为对比对象。
-> 由于 GKMD 停留在 1.5.1 派生 API 上，它同样缺少上游 1.6.0 至 2.1.0 中依赖 2.0 数据模型或 UMDF2 驱动的改动；
-> 其中适用于纯 USB/IP 的 USB/IP 运行时修复与 2.1.0 零分配路径已同步，未同步项见第 7 节。
+> 逐行精简单文件拷贝。架构差异表保留 **HIDMaestro 2.1.0**（GKMD 的分支点）对照，同步清单则跟进到
+> **最新上游 v2.4.1**。
+> 由于 GKMD 停留在 1.5.1 派生 API 上，它缺少上游 1.6.0 至 2.4.1 中依赖 2.0 数据模型、UMDF2 驱动或
+> 新增 profile 的改动；其中适用于纯 USB/IP 的运行时修复已同步，未同步项见第 7 节。
 
 ## 与 HIDMaestro 2.1.0 的差异
 
@@ -85,12 +89,12 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 
 | 维度 | HIDMaestro 2.1.0 | GKMD |
 | --- | --- | --- |
-| Profile 来源 | 337 个内建 profile（其中 103 个键盘/鼠标），从 `profiles/**/*.json` 链接；支持运行时自定义 / 提取 profile；严格校验的 source-generated JSON | 由 `StaticProfileRegistry.cs` 以代码构造的 10 个 persona；**无 JSON 目录、无 profile 提取** |
+| Profile 来源 | 337 个内建 profile（其中 103 个键盘/鼠标），从 `profiles/**/*.json` 链接；支持运行时自定义 / 提取 profile；严格校验的 source-generated JSON | 由 `StaticProfileRegistry.cs` 以代码构造的 13 个 persona；**无 JSON 目录、无 profile 提取** |
 | Profile 校验 | 严格 schema；被拒文件记入 `HMContext.ProfileLoadIssues` 并给出 JSON 路径；代码构造的 profile 抛出带 `ProfileId` / `JsonPath` 的 `HMProfileException` | C# 编译期构造；无 schema / JSON 路径诊断 |
 | 设备行为 | 设备即数据：report 字段、feature 应答、协议与 report 程序都是 profile 键，`deviceModelFrom` 提供默认模型；目录内程序编译为代码，目录外 profile 由解释器运行同一套程序 | 固定的 C# builder（`HidDescriptorBuilder`、`HidReportBuilder`、`VendorBlobCodec`）与手写 responder |
 | 多控制器设备 | `HMPort` / `HMPortSet` 支持一个 report 内承载多个控制器的适配器、分插器和接收器 | 无 |
 | 设备身份 | `identityKey` + lease 让 parent / child / 接口路径 / DirectInput GUID / SDL 路径 / ContainerId / serial 在 dispose、重启、重启系统与驱动升级后保持稳定 | serial 按控制器索引变化；无捕获 serial 的 profile 生成稳定的合成 serial |
-| Persona 覆盖 | 337 个 profile：Xbox 360 家族、Xbox One / Series（UMDF2）、DualShock 3 / 4、DualSense、Switch Pro / Joy-Con / Switch 2 Pro、Valve Steam Controller / Steam Deck、VR 控制器、方向盘、键盘鼠标、Wii U GameCube 适配器、PS Move 等 | 10 个 persona：Xbox 360、Xbox One、Xbox Series X\|S、DualShock 4 v2、DualSense、Switch Pro、Joy-Con L/R、键盘、鼠标 |
+| Persona 覆盖 | 337 个 profile：Xbox 360 家族、Xbox One / Series（UMDF2）、DualShock 3 / 4、DualSense、Switch Pro / Joy-Con / Switch 2 Pro、Valve Steam Controller / Steam Deck、VR 控制器、方向盘、键盘鼠标、Wii U GameCube 适配器、PS Move 等 | 13 个 persona：Xbox 360、Xbox One、Xbox Series X\|S、DualShock 4 v2、DualSense、Switch Pro、Joy-Con L/R、键盘、鼠标、精确触控板、触屏、笔 |
 | Xbox One / Series 传输 | 通过 UMDF2 呈现为 Windows `xinputhid` 视角；USB 线上协议不是 GIP | 以 **GIP 厂商类设备**跑在 USB/IP 上（`045E:02EA` / `045E:0B12`），包含 `[MS-GIPUSB]` 信封 |
 | Switch | Switch Pro / Joy-Con / Switch 2 Pro 的蓝牙与 USB 描述符，协议数据在 profile 中 | Switch Pro / Joy-Con 走 USB，responder 在代码侧 |
 | 键盘 / 鼠标 | `SubmitKeyboard` / `SubmitMouse` / `SubmitConsumer`、LED 状态、绝对鼠标，以及 103 个真实设备 profile | GKME 使用的两个简单内建 persona |
@@ -141,7 +145,7 @@ GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的
 | 资源逻辑名 | `HIDMaestro.*` | `GKMD.Resources.*` |
 | 运行时标识 | `Global\HIDMaestro*`、`HIDMAESTRO_TIMEOUT_SCALE`、`HKLM\SOFTWARE\HIDMaestro*` | `Global\GKMD*`、`GKMD_TIMEOUT_SCALE`、`HKLM\SOFTWARE\GKMD*` |
 | 双阶段构建 | 需要（先为 x64/ARM64 构建 UMDF2 驱动、companion、SWD helper 与 OpenVR 驱动，再构建 SDK） | 不需要，资源为固定文件 |
-| 版本 | `2.1.0` | `4.9.1.0`（跟随 GKME） |
+| 版本 | `2.1.0` | `4.11.0.0`（跟随 GKME） |
 | AOT / trimming | `IsAotCompatible=true`；source-generated JSON、`LibraryImport`，AOT 分析器把警告当构建失败；可直接 NativeAOT 发布 | `PublishAot=true`；每个发布产物都是 native，并通过 `gkmd_*` C ABI 导出；`GKLayoutLoader.cs` 中基于反射的 `System.Text.Json` 局部抑制 |
 | ARM64 | 单个 DLL 内含 x64 与 ARM64 驱动/传输载荷 | 四个 NativeAOT 构建；Windows ARM64 构建只内嵌 ARM64 安装器，载荷按 OS 架构选择 |
 | 宿主集成 | 通用 SDK | GKME 把源码编译进自己的 AOT 镜像；zip 的使用者通过 `gkmd_*` C ABI 调用 |
@@ -226,9 +230,31 @@ GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的
 - **submit 路径零分配**：`WriteInputFrame` 通过 section 指针写入、接受 span，seqlock 只用一个 write barrier 加一次 release store，`SetEvent` 门铃移出内联；`SubmitRawReport` 对没有固定字节的帧直接从调用方 span 写入；`SubmitState` 只在扩展 codec 与 XUSB GIP 块真正使用时才解析六个 simple slot，描述符路径由 `BuildReportInto` 自己读取轴值；`HidReportBuilder.WriteBits` 用一次掩码读改写写入任意 1–32 位字段，而不是逐位循环。
 - **输出按序投递（2.1.0）**：输出 ring 的 slot 在重填前先清零序号并加 barrier，落后 64 个包的读者不会把两个包混在一起通过两次校验。
 
+#### 已同步的上游 USB/IP 修复（2.2.0 → 2.4.1）
+
+以下 2.2.0–2.4.1 改动只涉及 USB/IP 传输、清扫与设备应答，不依赖 2.0 数据模型、UMDF2 驱动或新增 profile，因此已移植：
+
+- **连接表重试**（`TcpConnectionOwner`）：一次查找找不到 owner 时最多重读三次；每次重读的备用空间从 64 行递增到 8192 行。另记录「空间不足」与「没有对应连接」两种失败计数，便于诊断。
+- **退出程序的残留 attach**（`EndConnectionsToExitedServers`）：attach 前结束 host controller 与已退出 GKMD 进程之间仍建立的连接。被杀死在 import 握手内的进程会永久占住 host controller 的 attach 路径；结束该连接后，握手失败、请求返回，后续 attach 不再挂起。只结束 System 进程一侧、对端属于 GKMD 端口、且对端进程已有退出码的连接。
+- **按连接探测存活**：清扫不再读取 TCP listener 表（在某些机器上会漏掉其它进程的 loopback listener），改为同时向所有相关端口发起带 `SIO_TCP_INITIAL_RTO`（关闭 SYN 重传）的 connect；成功即视为存活。死端口在 1 秒预算内并行失败，首个 create 不再等待数秒。
+- **USB 2.0 端口计数**：从 host controller 的根集线器读取真正加载的 USB 2.0 端口数（不支持 USB 3、支持 USB 2.0 的端口），根集线器不回答时回退到驱动对 `NumberOfUsb20Ports` / `NumberOfUsb30Ports` 的规则；只把低于 SuperSpeed 的 import 计入。端口已满时 create 在 attach 前按名称拒绝，attach 失败时再检查一次。
+- **中断 IN 读取长度**：每个挂起的 interrupt IN URB 记住自己的 `TransferBufferLength`，输入泵、协议应答与排队帧的应答都不发送超过该长度的字节。
+- **扩展报文长度校验**：带 HID 接口的设备只发送与所声明输入报文长度一致的扩展帧；其它长度的帧不发送，最后一份报文继续服务读取与 `GET_REPORT(Input)`。
+- **无 Report ID 的输出报文**：描述符没有 `0x85` 项的设备在 interrupt OUT 与 `SET_REPORT` 上发布 report ID 0 和完整数据，不再把第一个数据字节误当成 report ID；键盘、鼠标与原始 Xbox 360 输出因此与 UMDF2 驱动的 ring 内容一致。
+- **精确触控板 / 触屏 / 笔**：新增 `precision-touchpad`、`touchscreen`、`pen` 三个内建 persona；`HidDescriptorBuilder` 可生成三种 digitizer 描述符及 Windows 启动时读取/写入的 feature 应答（含 257 字节触控板认证报告）。`GKController.SubmitTouch` / `SubmitPen` 按描述符打包 contacts 与笔状态，`TouchDeviceMode` 暴露 Windows 写入的 Device Mode。
+- **1024 字节输入通道**：GKMD 没有 UMDF2 驱动，不需要上游单独的 wide-frames section；输入 section 的扩展通道从 80 字节扩到 1024 字节，完整承载 10 指触屏的 104 字节报文与 257 字节 feature 应答。多帧 touch 提交通过进程内 input-read 事件逐帧交付，避免后一帧覆盖前一帧。
+
 另有一项 GKMD 自身的调整：server 监听自己的 `37286..37301`，避开 HIDMaestro 的 `18509..18524` / `28509..28524` 与 FlexInput 的 `18008`，两者可并存而不会互相接管对方的 import。该段用完后回退到 OS 分配的 loopback 端口。
 
 以下改动不适用或不属于 GKMD 的纯 USB/IP 运行时，因此未同步：owner record 与 transport index lease（身份/多程序系统）、直接安装 usbip-win2 host controller 与 `HMUninstall`（GKMD 保留官方安装器与仅探测策略）、2.0 数据模型，以及 2.1.0 的驱动侧工作（power policy、宿主与时钟优先级、移除重试、helper / `pnputil` 等待、xusb22 读者规则）。依赖驱动帧缓存或每连接 URB 归属的 2.1.0 USB/IP 时序修复同样未移植：手柄输入泵仍保留短队列并取最旧的一帧，而不是替换未被读取的那一帧；旧连接在释放设备之后才清空已挂起的读，新 import 可能在该窗口内 claim；unlink 仍只是移除已挂起的读并返回 `-ECONNRESET`，而不是丢弃已被取走的读的应答并在其后返回 0；audio URB 不携带其连接；attach 布局探测与 TCP 表大小未缓存。上游的 ARM64 **驱动**载荷同样未同步，但 GKMD 在同一个程序集的独立 ARM64 构建中内嵌上游 ARM64 **安装器**，因此已支持 Windows on Arm。
+
+2.2.0–2.4.1 中下列 USB/IP 层工作同样未进入 GKMD，因为它们依赖 2.0 数据模型、UMDF2 驱动或 GKMD 未内建的 profile：
+
+- **XUSB / GIP 设备函数**：上游把 `xusbCompanion` 与 `xinputhid` profile 作为模型数据（`usbFunction` / `gipFunction`）在 USB/IP 上呈现；GKMD 的 Xbox 360 / One / Series persona 已有自己的描述符与 GIP responder，且没有对应的 JSON 模型。
+- **USB 记录账本与 node stamp**：`UsbRecords`、`UsbNodeStamp`、`UsbPresentation`、`UsbipRemoval` 服务于 2.0 的 owner record、`xinputhid` 命名与卸载；GKMD 没有卸载 API 和设备记录。
+- **usbip-win2 根集线器过滤器**：2.4.0 在自有 host controller 的根集线器上运行 usbip-win2 filter，并让 attach 等它重启；GKMD 使用官方安装器，不注册该 filter。
+- **PID 块**：`UsbipEmulatedDevice.Pid` 为带 PID usage page 的 profile 提供 FFB feature 块；GKMD 的静态 profile 没有 PID 设备。
+- **创建设备后的 HID collection 等待与首次安装等待**：它们依赖 `DeviceOrchestrator` 的 PnP 观察；GKMD 在 attach 返回后即交回控制器。
 
 #### 1.12.0 之后未同步的上游工作（1.12.0 → 2.1.0）
 

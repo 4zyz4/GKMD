@@ -31,13 +31,14 @@ internal static class SharedMemoryIO
 {
     // ── Layout constants ──────────────────────────────────────────────────
     //
-    // GKMD_SHARED_INPUT (362 bytes, was 278 pre-v1.3.5):
-    //   ULONG  SeqNo                offset 0
-    //   ULONG  DataSize             offset 4
-    //   UCHAR  Data[256]            offset 8     ← legacy report data, RID stripped
-    //   UCHAR  GipData[14]          offset 264
-    //   ULONG  ExtendedReportSize   offset 278   ← v1.3.5: 0 = legacy, >0 = use ExtendedReportData
-    //   UCHAR  ExtendedReportData[80] offset 282 ← v1.3.5: full RID-included report (Sony BT 0x31 / 0x11)
+    // GKMD_SHARED_INPUT (1306 bytes, was 362 before 4.11.0):
+    //   ULONG  SeqNo                  offset 0
+    //   ULONG  DataSize               offset 4
+    //   UCHAR  Data[256]              offset 8     ← legacy report data, RID stripped
+    //   UCHAR  GipData[14]            offset 264
+    //   ULONG  ExtendedReportSize     offset 278   ← v1.3.5: 0 = legacy, >0 = use ExtendedReportData
+    //   UCHAR  ExtendedReportData[1024] offset 282 ← v1.3.5: full RID-included report
+    //                                                (Sony BT 0x31 / 0x11; 4.11.0: touch reports)
     //
     // A frame carries EITHER legacy OR extended per frame (mode-switch),
     // not both. The writer clears ExtendedReportSize on legacy frames so a
@@ -75,8 +76,13 @@ internal static class SharedMemoryIO
     // v1.3.5 — vendor-blob extended report (mode-switch path).
     public const int EXTENDED_SIZE_OFFSET       = GIP_DATA_OFFSET + GIP_DATA_LENGTH; // 278
     public const int EXTENDED_DATA_OFFSET       = EXTENDED_SIZE_OFFSET + 4;          // 282
-    public const int EXTENDED_DATA_CAPACITY     = 80;
-    public const int SHARED_INPUT_SIZE          = EXTENDED_DATA_OFFSET + EXTENDED_DATA_CAPACITY; // 362
+    // 2.4.0 — the lane carries a precision touchscreen's whole report. GKMD
+    // has no UMDF2 driver, so its separate wide-frames section is not needed:
+    // the in-process input section simply holds up to 1024 bytes here, which
+    // also covers a touchpad's 257-byte certification answer in the control
+    // reply buffer.
+    public const int EXTENDED_DATA_CAPACITY     = 1024;
+    public const int SHARED_INPUT_SIZE          = EXTENDED_DATA_OFFSET + EXTENDED_DATA_CAPACITY; // 1306
 
     // Output ring layout:
     public const int OUTPUT_RING_SLOTS  = 64;
@@ -91,6 +97,13 @@ internal static class SharedMemoryIO
 
     private static readonly Dictionary<int, IntPtr> s_inputViews  = new();
     private static readonly Dictionary<int, AutoResetEvent> s_inputEvents = new();
+    // Set by the input pump once it has copied a frame out of the section,
+    // so a touch submit that writes several reports waits for each to be
+    // taken before overwriting it.
+    private static readonly Dictionary<int, AutoResetEvent> s_inputReadEvents = new();
+    // The Device Mode Windows last wrote to a touchscreen's or touchpad's
+    // configuration collection, by controller index.
+    private static readonly Dictionary<int, int> s_touchDeviceModes = new();
     private static readonly Dictionary<int, IntPtr> s_outputViews   = new();
     private static readonly Dictionary<int, AutoResetEvent> s_outputEvents  = new();
 
@@ -190,8 +203,47 @@ internal static class SharedMemoryIO
             // Auto-reset so a single wait consumes the signal.
             s_inputViews[controllerIndex] = view;
             s_inputEvents[controllerIndex] = new AutoResetEvent(false);
+            s_inputReadEvents[controllerIndex] = new AutoResetEvent(false);
             return view;
         }
+    }
+
+    /// <summary>The input pump has copied a frame out of the section. Wakes a
+    /// touch submit waiting to write the next report of a multi-part frame.
+    /// Never throws.</summary>
+    internal static void SignalInputRead(int controllerIndex)
+    {
+        try
+        {
+            AutoResetEvent? ev;
+            lock (s_inputViews)
+                ev = s_inputReadEvents.TryGetValue(controllerIndex, out var found) ? found : null;
+            ev?.Set();
+        }
+        catch { }
+    }
+
+    /// <summary>Wait, bounded, until the input pump has taken a frame from
+    /// the section. True when it did; false on the timeout, which only
+    /// means the caller may overwrite the frame, never that it is lost in
+    /// the section.</summary>
+    internal static bool WaitInputRead(int controllerIndex, int timeoutMs)
+    {
+        AutoResetEvent? ev;
+        lock (s_inputViews)
+            ev = s_inputReadEvents.TryGetValue(controllerIndex, out var found) ? found : null;
+        return ev == null || ev.WaitOne(timeoutMs);
+    }
+
+    internal static void SetTouchDeviceMode(int controllerIndex, int mode)
+    {
+        lock (s_touchDeviceModes) s_touchDeviceModes[controllerIndex] = mode;
+    }
+
+    internal static int? GetTouchDeviceMode(int controllerIndex)
+    {
+        lock (s_touchDeviceModes)
+            return s_touchDeviceModes.TryGetValue(controllerIndex, out int mode) ? mode : null;
     }
 
     /// <summary>Returns the view pointer for the controller's OUTPUT block,
@@ -440,7 +492,12 @@ internal static class SharedMemoryIO
             if (s_inputEvents.TryGetValue(controllerIndex, out AutoResetEvent? ev))
                 ev.Dispose();
             s_inputEvents.Remove(controllerIndex);
+
+            if (s_inputReadEvents.TryGetValue(controllerIndex, out AutoResetEvent? rev))
+                rev.Dispose();
+            s_inputReadEvents.Remove(controllerIndex);
         }
+        lock (s_touchDeviceModes) s_touchDeviceModes.Remove(controllerIndex);
         lock (s_outputViews)
         {
             if (s_outputViews.TryGetValue(controllerIndex, out IntPtr v))
@@ -473,7 +530,11 @@ internal static class SharedMemoryIO
             foreach (var ev in s_inputEvents.Values)
                 ev.Dispose();
             s_inputEvents.Clear();
+            foreach (var ev in s_inputReadEvents.Values)
+                ev.Dispose();
+            s_inputReadEvents.Clear();
         }
+        lock (s_touchDeviceModes) s_touchDeviceModes.Clear();
         lock (s_outputViews)
         {
             foreach (var v in s_outputViews.Values)

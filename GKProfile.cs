@@ -201,6 +201,14 @@ public sealed class GKProfile
     /// (e.g. Sony BT Report 0x31).</summary>
     public bool HasExtendedInput => Inner.ExtendedReport != null;
 
+    /// <summary>True when the profile declares a touchscreen or touchpad
+    /// collection. <see cref="GKController.SubmitTouch"/> packs it.</summary>
+    public bool HasTouch => Inner.Touch != null;
+
+    /// <summary>True when the profile declares a pen collection.
+    /// <see cref="GKController.SubmitPen"/> packs it.</summary>
+    public bool HasPen => Inner.Pen != null;
+
     /// <summary>True if the profile declares a vendor-blob output report
     /// for parsed-field decoding.</summary>
     public bool HasExtendedOutput => Inner.ExtendedOutputReport != null;

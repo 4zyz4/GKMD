@@ -32,6 +32,13 @@ internal static class UsbipBackend
         // Deploy on demand. Idempotent, and a no-op on every machine that
         // already has it.
         UsbipDriverInstaller.EnsureInstalled(progress);
+#if GKMD_WINDOWS
+        // A create past the host controller's USB 2.0 ports is refused by
+        // name before anything else machine-wide happens. Another program
+        // can take the last port between this count and the attach, so the
+        // attach asks again when it fails.
+        ThrowIfPortsFull();
+#endif
 
         var server = UsbipServer.GetOrStart();
         SweepStaleOnce(server);
@@ -43,8 +50,24 @@ internal static class UsbipBackend
             // Low-latency (WSK event callbacks) is the default receive mode;
             // pass UsbipReceiveMode.ZeroCopy to fall back to the pre-0.9.8.0
             // MDL path if a persona's isochronous audio misbehaves.
-            int vhciPort = VhciClient.Attach("127.0.0.1", server.Port, device.BusId,
+            int vhciPort;
+#if GKMD_WINDOWS
+            try
+            {
+                vhciPort = VhciClient.Attach("127.0.0.1", server.Port, device.BusId,
                                              UsbipReceiveMode.LowLatency);
+            }
+            catch (System.ComponentModel.Win32Exception) when (PortsFull(out _, out _))
+            {
+                // Another program took the last port between the count and
+                // the attach.
+                ThrowIfPortsFull();
+                throw;
+            }
+#else
+            vhciPort = VhciClient.Attach("127.0.0.1", server.Port, device.BusId,
+                                         UsbipReceiveMode.LowLatency);
+#endif
             return new UsbipBackendHandle(server, device, vhciPort);
         }
         catch
@@ -92,7 +115,19 @@ internal static class UsbipBackend
                 var rows = VhciClient.GetImportedDevices();
                 var own = new System.Collections.Generic.HashSet<string>();
                 foreach (var device in server.SnapshotDevices()) own.Add(device.BusId);
-                var listening = ListeningLoopbackPorts();
+                // Every port whose answer decides a detach or a cancel is
+                // asked together, by a connect: the listener table can miss
+                // a live loopback listener of another process, and a sweep
+                // that trusted it plugged out a live program's devices.
+                var view = new SweepView();
+                var ask = new System.Collections.Generic.HashSet<int>();
+                foreach (var row in rows)
+                    if (row.Host == "127.0.0.1" && TryServicePort(row.Service, out int port)
+                        && port != server.Port && IsOurPort(port))
+                        ask.Add(port);
+                for (int port = UsbipServer.BasePort; port < UsbipServer.BasePort + UsbipServer.PortRange; port++)
+                    if (port != server.Port) ask.Add(port);
+                view.Probe(ask);
                 foreach (var row in rows)
                 {
                     if (row.Host != "127.0.0.1" || !TryServicePort(row.Service, out int port)) continue;
@@ -106,13 +141,13 @@ internal static class UsbipBackend
                         if (!own.Contains(row.BusId))
                             VhciClient.DetachLocation(row.Host, port, row.BusId);
                     }
-                    else if (!listening.Contains(port))
+                    else if (!view.IsListening(port))
                     {
                         // Nothing listens on the port: its server is gone.
                         VhciClient.DetachLocation(row.Host, port, row.BusId);
                     }
                 }
-                CancelAttemptsForDeadPorts(server.Port, own, listening);
+                CancelAttemptsForDeadPorts(server.Port, own, view);
             });
         }
         catch { /* best-effort recovery */ }
@@ -126,12 +161,12 @@ internal static class UsbipBackend
     /// process left there. The whole list goes in one request per
     /// handle.</summary>
     private static void CancelAttemptsForDeadPorts(int ownPort,
-        System.Collections.Generic.HashSet<string> own, System.Collections.Generic.HashSet<int> listening)
+        System.Collections.Generic.HashSet<string> own, SweepView view)
     {
         var locations = new System.Collections.Generic.List<(int Port, string BusId)>();
         for (int port = UsbipServer.BasePort; port < UsbipServer.BasePort + UsbipServer.PortRange; port++)
         {
-            if (port == ownPort || listening.Contains(port)) continue;
+            if (port == ownPort || view.IsListening(port)) continue;
             for (int devnum = 1; devnum <= 8; devnum++)
                 locations.Add((port, $"1-{devnum}"));
         }
@@ -143,14 +178,89 @@ internal static class UsbipBackend
         VhciClient.StopAttachAttempts("127.0.0.1", locations);
     }
 
-    /// <summary>Loopback TCP ports something listens on.</summary>
-    private static System.Collections.Generic.HashSet<int> ListeningLoopbackPorts()
+    /// <summary>One sweep's view of the SDK's ports: whether each has a
+    /// listener, asked once per port however many locations the sweep
+    /// checks there.</summary>
+    internal sealed class SweepView
     {
-        var set = new System.Collections.Generic.HashSet<int>();
-        foreach (var ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
-            if (System.Net.IPAddress.IsLoopback(ep.Address) || ep.Address.Equals(System.Net.IPAddress.Any))
-                set.Add(ep.Port);
-        return set;
+        private readonly System.Collections.Generic.Dictionary<int, bool> _answered = new();
+
+        /// <summary>Whether a server listens on the loopback port: a connect
+        /// to it succeeds. The TCP listener table is not read: on one test
+        /// machine it listed no live loopback listener of another process
+        /// while netstat showed the port listening, and a sweep that trusted
+        /// it plugged out a live program's devices as a dead server's.
+        /// Asked once per port per view.</summary>
+        public bool IsListening(int port)
+        {
+            if (!_answered.TryGetValue(port, out bool live))
+            {
+                Probe(new[] { port });
+                live = _answered[port];
+            }
+            return live;
+        }
+
+        /// <summary>Ask every port in <paramref name="ports"/> this view has
+        /// not asked yet, all at once. A connect to a closed port fails as
+        /// soon as its reset comes back (<see cref="NewProbeSocket"/>), so a
+        /// probe of a range of closed ports takes a few milliseconds. The
+        /// whole probe is held to the deadline.</summary>
+        public void Probe(System.Collections.Generic.IEnumerable<int> ports)
+        {
+            var pending = new System.Collections.Generic.List<(int Port, System.Net.Sockets.Socket Socket, System.Threading.Tasks.Task Connect)>();
+            try
+            {
+                foreach (int port in ports)
+                {
+                    if (port <= 0 || _answered.ContainsKey(port) || pending.Exists(p => p.Port == port)) continue;
+                    var socket = NewProbeSocket();
+                    System.Threading.Tasks.Task connect;
+                    try { connect = socket.ConnectAsync(System.Net.IPAddress.Loopback, port); }
+                    catch (Exception e) { connect = System.Threading.Tasks.Task.FromException(e); }
+                    pending.Add((port, socket, connect));
+                }
+                if (pending.Count == 0) return;
+                try { System.Threading.Tasks.Task.WaitAll(pending.ConvertAll(p => p.Connect).ToArray(), ExportsDeadlineMs); }
+                catch (AggregateException) { /* a refused port: its task says so below */ }
+                foreach (var (port, socket, connect) in pending)
+                    _answered[port] = connect.IsCompletedSuccessfully && socket.Connected;
+            }
+            finally
+            {
+                foreach (var (port, socket, _) in pending)
+                {
+                    _answered.TryAdd(port, false);
+                    socket.Dispose();
+                }
+            }
+        }
+    }
+
+    // The whole probe, from connect to the last answer.
+    private const int ExportsDeadlineMs = 1000;
+
+    // SIO_TCP_INITIAL_RTO (mstcpip.h, _WSAIOW(IOC_VENDOR, 17)) with its
+    // TCP_INITIAL_RTO_PARAMETERS: Rtt TCP_INITIAL_RTO_UNSPECIFIED_RTT
+    // (0xFFFF, the stack's own), MaxSynRetransmissions
+    // TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS (0xFE).
+    private const int SioTcpInitialRto = unchecked((int)0x98000011);
+    private static readonly byte[] s_noSynRetransmissions = { 0xFF, 0xFF, 0xFE, 0x00 };
+
+    /// <summary>A TCP socket for a liveness connect. Windows sends the SYN
+    /// to a closed port again after the reset, for about 2 s, before it
+    /// fails the connect. With SYN retransmissions turned off the same
+    /// connect fails in under a millisecond, and a connect to a server that
+    /// accepts still succeeds. A server whose accept backlog is full resets
+    /// the SYN as well, and reads as gone. The server accepts each
+    /// connection as it comes.</summary>
+    private static System.Net.Sockets.Socket NewProbeSocket()
+    {
+        var socket = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        try { socket.IOControl(SioTcpInitialRto, s_noSynRetransmissions, null); }
+        catch (Exception) { /* the plain connect, held to the deadline */ }
+        return socket;
     }
 
     /// <summary>Detach every usbip device this SDK owns, including the
@@ -217,8 +327,81 @@ internal static class UsbipBackend
     private static bool TryServicePort(string service, out int port) => int.TryParse(service, out port);
 
     /// <summary>A port of GKMD's range (<see cref="UsbipServer"/>).</summary>
-    private static bool IsOurPort(int port) =>
+    internal static bool IsOurPort(int port) =>
         port >= UsbipServer.BasePort && port < UsbipServer.BasePort + UsbipServer.PortRange;
+
+#if GKMD_WINDOWS
+    /// <summary>The USB 2.0 ports the host controller runs with: the count
+    /// its root hub reports (<see cref="VhciClient.Usb20PortsFromRootHub"/>),
+    /// which is the one the driver loaded. When the hub does not answer,
+    /// the driver's own rule over its parameters
+    /// (<see cref="Usb20PortsFromParameters"/>). Every device the SDK
+    /// attaches is full or high speed and takes one of them.</summary>
+    internal static int Usb20Ports() => VhciClient.Usb20PortsFromRootHub() ?? Usb20PortsFromParameters();
+
+    /// <summary>usbip-win2 0.9.8.1's count of USB 2.0 ports from its
+    /// <c>NumberOfUsb20Ports</c> and <c>NumberOfUsb30Ports</c> parameters
+    /// (drivers/ude/vhci.cpp, query_usb_ports_cnt and set_usb_ports_cnt):
+    /// each 30 when not set and held to 1 to 254, USB 3 first, and the
+    /// USB 2.0 count then cut to the 255 ports the two may take together.
+    /// The values read now, which a change since the driver loaded makes
+    /// differ from the driver's own.</summary>
+#pragma warning disable CA1416 // the registry is read only in the Windows build
+    internal static int Usb20PortsFromParameters()
+    {
+        int usb2 = 30, usb3 = 30;
+        try
+        {
+            using var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\usbip2_ude\Parameters");
+            if (k?.GetValue("NumberOfUsb20Ports") is int n2) usb2 = n2;
+            if (k?.GetValue("NumberOfUsb30Ports") is int n3) usb3 = n3;
+        }
+        catch { }
+        return Usb20PortsRule(usb2, usb3);
+    }
+#pragma warning restore CA1416
+
+    /// <summary>set_usb_ports_cnt over the two parameter values.</summary>
+    internal static int Usb20PortsRule(int usb2, int usb3)
+    {
+        usb3 = Math.Clamp(usb3, 1, 254);
+        return Math.Min(Math.Clamp(usb2, 1, 254), 255 - usb3);
+    }
+
+    /// <summary>The imports on USB 2.0 ports among <paramref name="speeds"/>,
+    /// the speed of every import the host controller lists, every
+    /// program's. A SuperSpeed import sits on a USB 3 port (vhci.cpp
+    /// get_port_range).</summary>
+    internal static int Usb20PortsUsed(System.Collections.Generic.IEnumerable<int> speeds)
+    {
+        int used = 0;
+        foreach (int speed in speeds)
+            if (speed < VhciClient.UsbSpeedSuper) used++;
+        return used;
+    }
+
+    /// <summary>True when every USB 2.0 port of the host controller holds
+    /// an import, every program's counted.</summary>
+    private static bool PortsFull(out int ports, out int used)
+    {
+        ports = Usb20Ports();
+        used = 0;
+        try { used = Usb20PortsUsed(VhciClient.GetImportedSpeeds()); } catch { return false; }
+        return used >= ports;
+    }
+
+    /// <summary>The named refusal of a create past the host controller's
+    /// USB 2.0 ports. Nothing is asked of a machine whose host controller
+    /// is not installed: it has no import.</summary>
+    internal static void ThrowIfPortsFull()
+    {
+        if (!VhciClient.IsAvailable()) return;
+        if (!PortsFull(out int ports, out int used)) return;
+        throw new InvalidOperationException(
+            $"Every one of the USB/IP host controller's {ports} USB 2.0 ports holds a device " +
+            $"({used} attached, this program's and others'). Dispose a controller first.");
+    }
+#endif
 }
 
 /// <summary>The live backing of one usbip-backend controller. Disposal

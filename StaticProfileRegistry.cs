@@ -27,6 +27,9 @@ internal static class StaticProfileRegistry
             serial: "000000000002");
         s_profiles["keyboard"] = BuildKeyboard();
         s_profiles["mouse"] = BuildMouse();
+        s_profiles["precision-touchpad"] = BuildPrecisionTouchpad();
+        s_profiles["touchscreen"] = BuildTouchscreen();
+        s_profiles["pen"] = BuildPen();
         s_profiles["xbox-one"] = BuildXboxOne();
         s_profiles["xbox-series"] = BuildXboxSeries();
     }
@@ -1053,5 +1056,141 @@ internal static class StaticProfileRegistry
                     "[panLE16] in WHEEL_DELTA units.",
             UsbConfiguration = uc
         };
+    }
+
+    // ── Touchscreen, precision touchpad, pen (2.4.0) ─────────────────────
+
+    private static ControllerProfile BuildPrecisionTouchpad()
+    {
+        var builder = new HidDescriptorBuilder().Touchpad(contacts: 5);
+        return BuildDigitizer(
+            id: "precision-touchpad",
+            name: "Microsoft Precision Touchpad",
+            product: "Precision Touchpad",
+            pid: "0x0B0D",
+            serial: "PTP0001",
+            type: "touchpad",
+            builder: builder,
+            maxPacketSize: 64);
+    }
+
+    private static ControllerProfile BuildTouchscreen()
+    {
+        var builder = new HidDescriptorBuilder().Touchscreen(contacts: 10);
+        return BuildDigitizer(
+            id: "touchscreen",
+            name: "Microsoft Touchscreen",
+            product: "Touchscreen",
+            pid: "0x0B0E",
+            serial: "TS0001",
+            type: "touchscreen",
+            builder: builder,
+            maxPacketSize: 128);
+    }
+
+    private static ControllerProfile BuildPen()
+    {
+        var builder = new HidDescriptorBuilder().Pen();
+        return BuildDigitizer(
+            id: "pen",
+            name: "Microsoft Pen Digitizer",
+            product: "Pen Digitizer",
+            pid: "0x0B0F",
+            serial: "PEN0001",
+            type: "pen",
+            builder: builder,
+            maxPacketSize: 16);
+    }
+
+    private static ControllerProfile BuildDigitizer(string id, string name, string product,
+        string pid, string serial, string type, HidDescriptorBuilder builder, int maxPacketSize)
+    {
+        byte[] descriptor = builder.Build();
+        int inputSize = builder.InputReportByteSize + (builder.DescriptorContainsReportId() ? 1 : 0);
+        var uc = new UsbConfigurationSpec
+        {
+            ConfigurationValue = 1,
+            Attributes = 0x80,
+            MaxPowerMilliamps = 100,
+            BusSpeed = "high",
+            DeviceDescriptorHex = $"1201000200000040{DeviceIdBytes("0x045E", pid)}000101020301",
+            ConfigurationDescriptorHex = HidConfigDescriptor(descriptor.Length, maxPacketSize),
+            Interfaces = new List<UsbInterfaceSpec>
+            {
+                new UsbInterfaceSpec
+                {
+                    InterfaceNumber = 0, Function = "hid",
+                    AltSettings = new List<UsbAltSettingSpec>
+                    {
+                        new UsbAltSettingSpec
+                        {
+                            AltSetting = 0, InterfaceClass = 3, InterfaceSubClass = 0, InterfaceProtocol = 0,
+                            Endpoints = new List<UsbEndpointSpec>
+                            {
+                                new UsbEndpointSpec
+                                {
+                                    Address = 0x81, TransferType = "interrupt",
+                                    MaxPacketSize = maxPacketSize, Interval = 1,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        var answers = new List<FeatureAnswerSpec>();
+        foreach (var (featureId, data, notify) in builder.FeatureAnswers)
+            answers.Add(new FeatureAnswerSpec { ReportId = featureId, Data = data, Notify = notify });
+
+        return new ControllerProfile
+        {
+            Id = id,
+            Name = name,
+            Vendor = "Microsoft",
+            Vid = "0x045E",
+            Pid = pid,
+            ProductString = product,
+            ManufacturerString = "Microsoft",
+            SerialNumberString = serial,
+            Type = type,
+            Descriptor = Convert.ToHexString(descriptor).ToLowerInvariant(),
+            InputReportSize = inputSize,
+            Notes = "USB/IP digitizer persona. The descriptor and every feature answer are " +
+                    "built by HidDescriptorBuilder; GKController.SubmitTouch/SubmitPen pack the " +
+                    "reports, and a report longer than the old 80-byte lane uses the 1024-byte " +
+                    "extended input lane.",
+            UsbConfiguration = uc,
+            Touch = builder.Touch,
+            Pen = builder.PenSpec,
+            FeatureAnswers = answers,
+        };
+    }
+
+    // One HID interface with one interrupt IN endpoint, the configuration a
+    // touchscreen, touchpad or pen presents.
+    private static string HidConfigDescriptor(int reportDescriptorLength, int maxPacketSize)
+    {
+        const int total = 9 + 9 + 9 + 7;   // config + interface + HID + endpoint
+        return "0902" + total.ToString("X2") + "00" + "0101" + "00" + "80" + "32"
+             + "090400000103000000"
+             + "09211101000122"
+             + (reportDescriptorLength & 0xFF).ToString("X2")
+             + ((reportDescriptorLength >> 8) & 0xFF).ToString("X2")
+             + "07058103"
+             + (maxPacketSize & 0xFF).ToString("X2")
+             + ((maxPacketSize >> 8) & 0xFF).ToString("X2")
+             + "01";
+    }
+
+    private static string DeviceIdBytes(string vid, string pid)
+    {
+        static string Le16(string hex)
+        {
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex[2..];
+            int value = Convert.ToInt32(hex, 16);
+            return $"{value & 0xFF:X2}{(value >> 8) & 0xFF:X2}";
+        }
+        return Le16(vid) + Le16(pid);
     }
 }

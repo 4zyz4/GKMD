@@ -86,6 +86,11 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     // and SET_REPORT(Feature, 0) stores it.
     private readonly int _resolutionMultiplier;
     private byte _resolutionMultiplierValue;
+    // Feature reports the profile answers itself (a precision touchpad's
+    // certification report is 257 bytes), and the configuration collection's
+    // Device Mode, which Windows writes when the device starts.
+    private readonly Dictionary<byte, FeatureAnswerSpec>? _featureAnswers;
+    private readonly TouchSpec? _touchSpec;
     private readonly IntPtr _inputView;
     private readonly IntPtr _outputView;
     private readonly AutoResetEvent _outputEvent;
@@ -108,6 +113,9 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     private readonly Queue<QueuedFrame> _frameQueue = new();     // built wire reports awaiting a read
     private readonly Stack<byte[]> _spareFrames = new();         // buffers a dropped or answered frame gives back
     private readonly Queue<uint> _pendingInterruptIn = new();    // seqnums of parked interrupt IN URBs
+    // Buffer length of each parked interrupt IN read, by seqnum: an answer
+    // carries at most the bytes its URB asked for. Guarded by _hidLock.
+    private readonly Dictionary<uint, int> _parkedInLength = new();
     private byte[] _lastInputReport;
     private int _lastInputReportLength;
     private uint _lastSharedSeqNo;
@@ -215,13 +223,25 @@ internal sealed class UsbipEmulatedDevice : IDisposable
             }
         }
         _resolutionMultiplier = profile.UsbConfiguration?.ResolutionMultiplier ?? 0;
+        _touchSpec = profile.Touch;
+        int answerMax = ResponseBufferMaxLength;
+        if (profile.FeatureAnswers is { Count: > 0 } answers)
+        {
+            _featureAnswers = new Dictionary<byte, FeatureAnswerSpec>(answers.Count);
+            foreach (var a in answers)
+            {
+                _featureAnswers[a.ReportId] = a;
+                // The reply buffer carries the largest answer whole.
+                if (a.Data.Length > answerMax) answerMax = a.Data.Length;
+            }
+        }
         // Enumerating as high-resolution (logical 1 = physical max 120) avoids
         // depending on a host-side SET before the first scroll. A host that
         // writes the feature overwrites this.
         _resolutionMultiplierValue = _resolutionMultiplier > 0 ? (byte)1 : (byte)0;
         _reportCapacity = Math.Max(Math.Max(_rawInputSize, 64), SharedMemoryIO.EXTENDED_DATA_CAPACITY);
         _pumpReport = new byte[_reportCapacity];
-        _controlReply = new byte[Math.Max(_reportCapacity, ResponseBufferMaxLength)];
+        _controlReply = new byte[Math.Max(_reportCapacity, answerMax)];
         _lastInputReport = new byte[_reportCapacity];
         _lastInputReportLength = Math.Max(1, _rawInputSize);
         if (_builder != null && _builder.InputReportId != 0) _lastInputReport[0] = _builder.InputReportId;
@@ -303,6 +323,7 @@ internal sealed class UsbipEmulatedDevice : IDisposable
         lock (_hidLock)
         {
             _pendingInterruptIn.Clear();
+            _parkedInLength.Clear();
             ClearQueuesLocked();
         }
         if (_switchProtocol)
@@ -320,6 +341,38 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     }
 
     // 鈹€鈹€ Input pump: shared section 鈫?interrupt IN 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+
+    /// <summary>An interrupt IN read parked on its endpoint, with the
+    /// length its URB asked for. Caller holds <see cref="_hidLock"/>.</summary>
+    private void ParkInLocked(uint seqnum, int transferLength)
+    {
+        _pendingInterruptIn.Enqueue(seqnum);
+        _parkedInLength[seqnum] = Math.Max(0, transferLength);
+    }
+
+    /// <summary>How much of a <paramref name="length"/>-byte answer the
+    /// parked read <paramref name="seqnum"/> takes: no more than its URB
+    /// asked for. A seqnum with no recorded length is one answered from a
+    /// queued frame, which the caller caps itself. Caller holds
+    /// <see cref="_hidLock"/>.</summary>
+    private int TakeInLengthLocked(uint seqnum, int length) =>
+        _parkedInLength.Remove(seqnum, out int want) ? Math.Min(length, want) : length;
+
+    /// <summary>Whether an extended frame of <paramref name="length"/> bytes
+    /// whose first byte is <paramref name="firstByte"/> goes out: on a
+    /// device with an HID interface only at the declared length of the input
+    /// report that byte names, or without report IDs of the one input
+    /// report. A device with no HID interface, and the Switch and GIP
+    /// responders, keep sending what their protocol says.</summary>
+    private bool SendsExtendedFrame(byte firstByte, int length)
+    {
+        if (_builder is not { } builder) return true;
+        int declared = builder.InputReportByteSize;
+        if (declared <= 0) return true;
+        return builder.InputReportId != 0
+            ? firstByte == builder.InputReportId && length == declared
+            : length == declared;
+    }
 
     private void InputPumpLoop()
     {
@@ -344,8 +397,17 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                 if (_stop) break;
 
                 int length;
-                if (!TryReadInputFrame(_pumpReport, out length)) continue;
+                if (!TryReadInputFrame(_pumpReport, out length, out bool extended)) continue;
+                // The frame is this device's now; a touch submit may write
+                // the next report of its hybrid frame.
+                SharedMemoryIO.SignalInputRead(_index);
                 var report = new ReadOnlySpan<byte>(_pumpReport, 0, length);
+
+                // An extended frame goes out only at the declared length of
+                // the input report it names. Any other frame is not sent,
+                // and the last report stands for the reads and for
+                // GET_REPORT(Input).
+                if (extended && !SendsExtendedFrame(report[0], length)) continue;
 
                 uint seq = 0;
                 bool have = false;
@@ -421,9 +483,10 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     /// <paramref name="report"/> and nothing is allocated. Between the two
     /// reads of the sequence number only the bytes the report takes are
     /// copied: the two sizes, then the extended report or the data.</summary>
-    private unsafe bool TryReadInputFrame(Span<byte> report, out int length)
+    private unsafe bool TryReadInputFrame(Span<byte> report, out int length, out bool extended)
     {
         length = 0;
+        extended = false;
         IntPtr view = _inputView;
         if (view == IntPtr.Zero) return false;
         byte* v = (byte*)view;
@@ -440,12 +503,14 @@ internal sealed class UsbipEmulatedDevice : IDisposable
         {
             seq1 = Volatile.Read(ref *(uint*)v);
             Thread.MemoryBarrier();
+            extended = false;
 
             int extSize = Unsafe.ReadUnaligned<int>(v + SharedMemoryIO.EXTENDED_SIZE_OFFSET);
             if (extSize > 0 && extSize <= SharedMemoryIO.EXTENDED_DATA_CAPACITY)
             {
                 new ReadOnlySpan<byte>(v + SharedMemoryIO.EXTENDED_DATA_OFFSET, extSize).CopyTo(report);
                 length = extSize;
+                extended = true;
             }
             else if (!hasHid)
             {
@@ -1266,12 +1331,15 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                     else if (_frameQueue.Count > 0) { frame = _frameQueue.Dequeue(); have = true; }
                     else
                     {
-                        _pendingInterruptIn.Enqueue(cmd.Seqnum);
+                        ParkInLocked(cmd.Seqnum, cmd.TransferBufferLength);
                     }
                 }
                 if (have)
                 {
-                    SendInterruptInReply(cmd.Seqnum, new ReadOnlySpan<byte>(frame.Buffer, 0, frame.Length));
+                    // The read takes no more of the queued frame than its
+                    // URB asked for.
+                    int send = Math.Min(frame.Length, Math.Max(0, cmd.TransferBufferLength));
+                    SendInterruptInReply(cmd.Seqnum, new ReadOnlySpan<byte>(frame.Buffer, 0, send));
                     lock (_hidLock) RecycleFrameLocked(frame.Buffer!);
                 }
                 if (_switchProtocol && SwitchLog.Enabled && SwitchLog.Due(ref _switchLastInLogMs))
@@ -1285,8 +1353,11 @@ internal sealed class UsbipEmulatedDevice : IDisposable
 
             // Interrupt OUT: a full output report, Report ID first when the
             // descriptor declares IDs. Same split as driver.c WRITE_REPORT.
-            byte rid = outPayload.Length > 0 ? outPayload[0] : (byte)0;
-            var outData = outPayload.Length > 0 ? outPayload[1..] : ReadOnlySpan<byte>.Empty;
+            // A descriptor with no report IDs gets ID 0 and the data whole,
+            // which is what the UMDF2 driver publishes.
+            bool ids = _builder is { UsesReportIds: true };
+            byte rid = ids && outPayload.Length > 0 ? outPayload[0] : (byte)0;
+            var outData = !ids ? outPayload : outPayload.Length > 0 ? outPayload[1..] : ReadOnlySpan<byte>.Empty;
             if (_switchProtocol && SwitchLog.Enabled
                 && (rid != 0x10 || SwitchLog.Due(ref _switchLastRumbleLogMs)))
             {
@@ -1321,7 +1392,11 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                 {
                     uint s = _pendingInterruptIn.Dequeue();
                     if (s != victimSeqnum) _pendingInterruptIn.Enqueue(s);
-                    else removed = true;
+                    else
+                    {
+                        _parkedInLength.Remove(s);
+                        removed = true;
+                    }
                 }
             }
         }
@@ -1699,6 +1774,19 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                         return;
                     }
 
+                    // The profile's own answers, such as a precision
+                    // touchpad's 257-byte certification report. They come
+                    // before the Sony stub table because a profile declares
+                    // its own IDs.
+                    if (_featureAnswers != null && _featureAnswers.TryGetValue(reportId, out var answer))
+                    {
+                        int n = Math.Min(answer.Data.Length, wLength);
+                        answer.Data.AsSpan(0, n).CopyTo(_controlReply);
+                        PublishOutput(SourceHidFeatureRead, reportId, ReadOnlySpan<byte>.Empty);
+                        SendRetSubmitSpan(cmd.Seqnum, 0, n, _controlReply.AsSpan(0, n));
+                        return;
+                    }
+
                     int stubLen = BuildFeatureStub(reportId, wLength, _controlReply);
                     if (stubLen < 0) { SendError(cmd.Seqnum, -UsbipProtocol.EPipe); return; }
                     PublishOutput(SourceHidFeatureRead, reportId, ReadOnlySpan<byte>.Empty);
@@ -1716,6 +1804,18 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                 if (_resolutionMultiplier > 0 && reportType == 0x03 && reportId == 0)
                 {
                     if (payload.Length >= 1) _resolutionMultiplierValue = payload[0];
+                    SendRetSubmit(cmd.Seqnum, 0, payload.Length, null);
+                    return;
+                }
+                // A touchscreen's or touchpad's configuration collection: the
+                // Device Mode Windows writes once it takes the device.
+                if (_touchSpec is { DeviceModeReportId: > 0 } touch
+                    && reportType == 0x03 && reportId == touch.DeviceModeReportId)
+                {
+                    int shift = payload.Length > 1 && payload[0] == reportId ? 1 : 0;
+                    int at = shift + touch.DeviceModeOffset;
+                    if ((uint)at < (uint)payload.Length)
+                        SharedMemoryIO.SetTouchDeviceMode(_index, payload[at]);
                     SendRetSubmit(cmd.Seqnum, 0, payload.Length, null);
                     return;
                 }
@@ -1770,8 +1870,9 @@ internal sealed class UsbipEmulatedDevice : IDisposable
                     }
                 }
 
-                byte rid = payload.Length > 0 ? payload[0] : reportId;
-                var data = payload.Length > 0 ? payload[1..] : ReadOnlySpan<byte>.Empty;
+                bool reportIds = _builder is { UsesReportIds: true };
+                byte rid = reportIds && payload.Length > 0 ? payload[0] : reportId;
+                var data = !reportIds ? payload : payload.Length > 0 ? payload[1..] : ReadOnlySpan<byte>.Empty;
 
                 // DS4 authentication protocol:
                 // SET_FEATURE 0x80 with [0x03, 0x03] -> next GET_FEATURE 0x81 returns challenge response
@@ -2185,6 +2286,7 @@ internal sealed class UsbipEmulatedDevice : IDisposable
         lock (_hidLock)
         {
             _pendingInterruptIn.Clear();
+            _parkedInLength.Clear();
             ClearQueuesLocked();
         }
         _switchImuEnabled = false;
@@ -2214,10 +2316,17 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     // runs the detach path.
 
     private void SendInterruptInReply(uint seqnum, byte[] frame)
-        => SendRetSubmitSpan(seqnum, 0, frame.Length, frame);
+        => SendInterruptInReply(seqnum, frame.AsSpan());
 
     private void SendInterruptInReply(uint seqnum, ReadOnlySpan<byte> frame)
-        => SendRetSubmitSpan(seqnum, 0, frame.Length, frame);
+    {
+        // A parked read takes no more than its URB asked for. A read
+        // answered from a queued frame was capped by its caller.
+        int length;
+        lock (_hidLock) length = TakeInLengthLocked(seqnum, frame.Length);
+        if (length < 0) length = 0;
+        SendRetSubmitSpan(seqnum, 0, length, frame[..length]);
+    }
 
     private void SendError(uint seqnum, int status)
         => SendRetSubmitSpan(seqnum, status, 0, ReadOnlySpan<byte>.Empty);

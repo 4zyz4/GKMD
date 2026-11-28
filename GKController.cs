@@ -30,6 +30,21 @@ public sealed class GKController : IDisposable
     internal string? InstanceId { get; }
     public GKProfile Profile { get; }
 
+    /// <summary>The touchscreen or touchpad this profile declares, or null
+    /// when it declares none. <see cref="SubmitTouch"/> packs its
+    /// reports.</summary>
+    public GKTouchLayout? TouchLayout => _touchPacker?.TouchLayout;
+
+    /// <summary>The pen this profile declares, or null when it declares
+    /// none. <see cref="SubmitPen"/> packs its reports.</summary>
+    public GKPenLayout? PenLayout => _touchPacker?.PenLayout;
+
+    /// <summary>The Device Mode Windows last wrote to this touchscreen's or
+    /// touchpad's configuration collection: 2 for a touchscreen's multiple
+    /// input, 3 when Windows reads a touchpad's own reports, 0 for its mouse
+    /// collection. Null until Windows writes one.</summary>
+    public int? TouchDeviceMode => Internal.SharedMemoryIO.GetTouchDeviceMode(Index);
+
     // Issue #39: non-null when this controller runs on the USB/IP backend.
     // The backend's device emulator speaks the SAME shared-memory contract
     // (it reads the input section this class writes and publishes to the
@@ -45,6 +60,10 @@ public sealed class GKController : IDisposable
     // Encoder built once from the profile descriptor at construction time;
     // SubmitState reuses it for every frame.
     private readonly HidReportBuilder? _reportBuilder;
+    // Touchscreen, touchpad and pen reports, when the profile declares one.
+    private readonly Internal.TouchPacker? _touchPacker;
+    private readonly Internal.TouchBuffers? _touchBuffers;
+    private readonly object _touchLock = new();
     private readonly IntPtr _inputView;
     // Auto-reset event signaled by WriteInputFrame so the USB/IP device
     // emulator's input pump can wake immediately instead of busy-polling.
@@ -219,6 +238,11 @@ public sealed class GKController : IDisposable
         // GetOrBuildReportBuilder returns null — we handle them by using
         // InputReportSize for buffer sizing and skipping HidReportBuilder logic.
         _reportBuilder = profile.Inner.GetOrBuildReportBuilder();
+        if (profile.Inner.Touch != null || profile.Inner.Pen != null)
+        {
+            _touchPacker = new Internal.TouchPacker(profile.Inner);
+            _touchBuffers = new Internal.TouchBuffers();
+        }
         int reportSize = _reportBuilder != null ? _reportBuilder.InputReportByteSize : (profile.Inner.InputReportSize ?? 64);
         _reportBuffer = new byte[reportSize];
         _rawReportBuffer = new byte[reportSize];
@@ -350,6 +374,9 @@ public sealed class GKController : IDisposable
     public void SubmitState(in GKGamepadState state)
     {
         ThrowIfDisposed();
+        // A touchscreen, touchpad or pen profile carries its own reports;
+        // SubmitTouch and SubmitPen write them.
+        if (_touchPacker != null) return;
 
         long startTicks = OnSubmitLatencyMicros != null
             ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -1037,6 +1064,64 @@ public sealed class GKController : IDisposable
         if (_disposed) throw new ObjectDisposedException(nameof(GKController));
     }
 
+    /// <summary>Report the contacts on a touchscreen or touchpad: every
+    /// contact down or in range now, in the profile's own descriptor
+    /// (<see cref="TouchLayout"/>). A contact the last submit carried and
+    /// this one does not is lifted where it was. <paramref name="buttons"/>
+    /// are a touchpad's buttons, <see cref="GKMouseButtons.Left"/> the
+    /// click.</summary>
+    /// <exception cref="InvalidOperationException">The profile declares no
+    /// touchscreen or touchpad collection.</exception>
+    /// <exception cref="ArgumentException">More contacts than
+    /// <see cref="GKTouchLayout.MaxContacts"/>, one identifier twice, or an
+    /// identifier past <see cref="GKTouchLayout.MaxContactId"/>.</exception>
+    public void SubmitTouch(ReadOnlySpan<GKTouchContact> contacts, GKMouseButtons buttons = GKMouseButtons.None)
+    {
+        ThrowIfDisposed();
+        if (_touchPacker?.HasTouch != true)
+            throw new InvalidOperationException("This profile declares no touchscreen or touchpad collection.");
+        lock (_touchLock)
+        {
+            var frames = _touchPacker.PackTouch(contacts, buttons, _touchBuffers!);
+            WriteTouchFrames(frames);
+        }
+    }
+
+    /// <summary>Report the pen (<see cref="PenLayout"/>): in range or not,
+    /// the tip, its buttons, position, pressure and tilt. A pen out of range
+    /// reports nothing but that: every switch off and pressure zero, at its
+    /// last position.</summary>
+    /// <exception cref="InvalidOperationException">The profile declares no
+    /// pen collection.</exception>
+    public void SubmitPen(in GKPenState state)
+    {
+        ThrowIfDisposed();
+        if (_touchPacker?.HasPen != true)
+            throw new InvalidOperationException("This profile declares no pen collection.");
+        lock (_touchLock)
+        {
+            var frame = _touchPacker.PackPen(in state, _touchBuffers!);
+            WriteTouchFrames(new System.Collections.Generic.List<byte[]> { frame });
+        }
+    }
+
+    // Writes each report of a touch frame in order, waiting until the input
+    // pump has taken it from the section before the next overwrites it. A
+    // precision touchpad's hybrid mode sends more than one report when a
+    // submit both lifts and adds contacts.
+    private void WriteTouchFrames(System.Collections.Generic.List<byte[]> frames)
+    {
+        foreach (var frame in frames)
+        {
+            SharedMemoryIO.WriteInputFrame(
+                _inputView, _inputEvent, ref _inputSeqNo,
+                ReadOnlySpan<byte>.Empty, 0,
+                gipData: null,
+                extendedData: frame, extendedLen: frame.Length);
+            Internal.SharedMemoryIO.WaitInputRead(Index, Internal.TimeoutScale.Apply(100));
+        }
+    }
+
     /// <summary>The raw-report length exceptions, out of line so
     /// SubmitRawReport's own frame stays small on every frame it accepts.
     /// </summary>
@@ -1065,6 +1150,25 @@ public sealed class GKController : IDisposable
         // needs to forget it, not stop it again.
         try { Internal.SharedMemoryIO.UnregisterOutputPump(Index); } catch { }
         try { _outputCts.Dispose(); } catch { }
+
+        // Lift every contact and take the pen out of range while the device
+        // still reads the section, so a consumer that goes away with a
+        // contact down leaves no finger pressed on the host.
+        if (_touchPacker != null && _touchBuffers != null)
+        {
+            try
+            {
+                lock (_touchLock)
+                {
+                    WriteTouchFrames(_touchPacker.LiftFrames(_touchBuffers));
+                    if (_touchPacker.HasPen && _touchBuffers.HasPenAt)
+                        WriteTouchFrames(new System.Collections.Generic.List<byte[]>
+                            { _touchPacker.PackPen(new GKPenState { InRange = false }, _touchBuffers) });
+                }
+            }
+            catch { }
+        }
+
         _context.OnControllerDisposing(this);
     }
 }

@@ -183,6 +183,23 @@ public sealed class ControllerProfile
     [JsonPropertyName("usbConfiguration")]
     public UsbConfigurationSpec? UsbConfiguration { get; set; }
 
+    /// <summary>2.4.0 — the touchscreen or touchpad collection this profile
+    /// declares, when it has one. <see cref="GKController.SubmitTouch"/>
+    /// packs its reports.</summary>
+    [JsonPropertyName("touch")]
+    public TouchSpec? Touch { get; set; }
+
+    /// <summary>2.4.0 — the pen collection this profile declares, when it
+    /// has one. <see cref="GKController.SubmitPen"/> packs its reports.</summary>
+    [JsonPropertyName("pen")]
+    public PenSpec? Pen { get; set; }
+
+    /// <summary>2.4.0 — feature reports the SDK answers itself, such as a
+    /// precision touchpad's 257-byte certification report. The report ID is
+    /// the first byte of each answer.</summary>
+    [JsonPropertyName("featureAnswers")]
+    public List<FeatureAnswerSpec>? FeatureAnswers { get; set; }
+
     /// <summary>
     /// Whether triggers are combined into a single Z axis (true for Xbox on Windows).
     /// Combined: Z centers at 50%, LT pulls toward 0%, RT pulls toward 100%.

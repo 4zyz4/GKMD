@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-GKMD is a standalone virtual USB game controller engine, shipped as a NativeAOT shared library, that emulates USB devices in user mode through a virtual host controller (vHCI): [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows, and mainline Linux's in-kernel `vhci_hcd` on Linux. Either way it presents a real hardware identity to the kernel-facing HID / XInput / DirectInput / SDL / Gamepad APIs.
+GKMD is the **USB/IP-only edition of [HIDMaestro](https://github.com/hifihedgehog/HIDMaestro)** — and it also runs on Linux. It keeps a single transport backend (USB/IP) and ships as a NativeAOT shared library that emulates USB devices in user mode through a virtual host controller (vHCI): [usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows, and mainline Linux's in-kernel `vhci_hcd` on Linux. Either way it presents a real hardware identity to the kernel-facing HID / XInput / DirectInput / SDL / Gamepad APIs.
 
 ## Platforms
 
@@ -27,7 +27,7 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 
 - Upstream project: https://github.com/hifihedgehog/HIDMaestro
 - Origin version: `v1.5.1`
-- **Latest upstream compared: `v2.1.0`** (2026-10-27), the baseline for the API and behavior comparison. It moved device behavior into JSON profiles with compiled programs in 2.0, and ships identity keys, automatic transport installation, uninstall, VR and ARM64 payloads; 2.1.0 reworks frame delivery (each frame once, in order, under load), makes the Xbox 360 family survive a system sleep, raises the driver-host and device-clock priorities, returns profile objects as snapshots, and cuts the work done per frame in the SDK, the driver and the USB/IP transport. The public API changed in 2.0, so 1.x programs must migrate to 2.0.
+- **Latest upstream compared: `v2.4.1`** (2026-11-27), the baseline for the API and behavior comparison. It moved device behavior into JSON profiles with compiled programs in 2.0, and ships identity keys, automatic transport installation, uninstall, VR and ARM64 payloads; 2.1.0 reworks frame delivery (each frame once, in order, under load), makes the Xbox 360 family survive a system sleep, raises the driver-host and device-clock priorities, returns profile objects as snapshots, and cuts the work done per frame in the SDK, the driver and the USB/IP transport. 2.2.0–2.4.1 move ordinary profiles onto the USB/IP backend and add XUSB / GIP device functions, the PID block and a USB record ledger, usbip-win2's root-hub filter, feature answers past 64 bytes and a 1024-byte wide-frame lane. The public API changed in 2.0, so 1.x programs must migrate to 2.0.
 - Upstream license: MIT License (see `LICENSE`; GKMD retains the original copyright notice)
 - Namespaces: `HIDMaestro` / `HIDMaestro.Internal` / `HIDMaestro.Internal.Usbip`
   → `GKMD` / `GKMD.Internal` / `GKMD.Internal.Usbip`
@@ -36,7 +36,7 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 - Runtime identifiers: `Global\HIDMaestro*`, `HIDMAESTRO_TIMEOUT_SCALE`, `HKLM\SOFTWARE\HIDMaestro*`
   → `Global\GKMD*`, `GKMD_TIMEOUT_SCALE`, `HKLM\SOFTWARE\GKMD*`
 
-> Note: GKMD is the standalone product of a driver branch that evolved over the long term within the GKME project. It is **not** a line-by-line simplified single-file copy of HIDMaestro 1.5.1. This README compares GKMD against the **latest upstream, v2.1.0**, unless a row explicitly says "1.5.1 base". Because GKMD stays on the 1.5.1-derived API, it lacks the upstream work from 1.6.0 through 2.1.0 that builds on the 2.0 data model or the UMDF2 driver; its USB/IP runtime fixes and the 2.1.0 allocation-free lanes have been synced where they apply, and section 7 lists what has not.
+> Note: GKMD is the standalone product of a driver branch that evolved over the long term within the GKME project. It is **not** a line-by-line simplified single-file copy of HIDMaestro 1.5.1. The architecture tables keep **HIDMaestro 2.1.0**, GKMD's branch point, as the comparison; the sync list follows the **latest upstream, v2.4.1**. Because GKMD stays on the 1.5.1-derived API, it lacks the upstream work from 1.6.0 through 2.4.1 that builds on the 2.0 data model, the UMDF2 driver or new profiles; its USB/IP runtime fixes have been synced where they apply, and section 7 lists what has not.
 
 ## Differences from HIDMaestro 2.1.0
 
@@ -61,12 +61,12 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 
 | Dimension | HIDMaestro 2.1.0 | GKMD |
 | --- | --- | --- |
-| Profile source | 337 built-in profiles (103 keyboards and mice) linked from `profiles/**/*.json`; custom and extracted profiles load at runtime; strict source-generated JSON | 10 personas constructed in code by `StaticProfileRegistry.cs`; **no JSON catalog, no profile extraction** |
+| Profile source | 337 built-in profiles (103 keyboards and mice) linked from `profiles/**/*.json`; custom and extracted profiles load at runtime; strict source-generated JSON | 13 personas constructed in code by `StaticProfileRegistry.cs`; **no JSON catalog, no profile extraction** |
 | Profile validation | Strict schema; a refused file is reported in `HMContext.ProfileLoadIssues` with its JSON path; code-built profiles throw `HMProfileException` with `ProfileId` / `JsonPath` | C# compile-time construction; no schema or JSON-path diagnostics |
 | Device behavior | Devices are data: report fields, feature answers, protocols and report programs are profile keys, with `deviceModelFrom` supplying defaults; catalog programs compile to code, other profiles run the same programs on an interpreter | Fixed C# builders (`HidDescriptorBuilder`, `HidReportBuilder`, `VendorBlobCodec`) and hand-written responders |
 | Multi-controller devices | `HMPort` / `HMPortSet` for adapters, multitaps and receivers that carry several controllers in one report | None |
 | Device identity | `identityKey` + leases keep parent / child / interface path / DirectInput GUID / SDL path / container id / serial across dispose, restart, reboot and driver upgrade | A serial varies by controller index; profiles without one get a stable synthetic serial |
-| Persona coverage | 337 profiles: Xbox 360 family, Xbox One / Series (UMDF2), DualShock 3 / 4, DualSense, Switch Pro / Joy-Con / Switch 2 Pro, Valve Steam Controller / Steam Deck, VR controllers, wheels, keyboards and mice, Wii U GameCube adapter, PS Move, etc. | 10 personas: Xbox 360, Xbox One, Xbox Series X\|S, DualShock 4 v2, DualSense, Switch Pro, Joy-Con L/R, keyboard, mouse |
+| Persona coverage | 337 profiles: Xbox 360 family, Xbox One / Series (UMDF2), DualShock 3 / 4, DualSense, Switch Pro / Joy-Con / Switch 2 Pro, Valve Steam Controller / Steam Deck, VR controllers, wheels, keyboards and mice, Wii U GameCube adapter, PS Move, etc. | 13 personas: Xbox 360, Xbox One, Xbox Series X\|S, DualShock 4 v2, DualSense, Switch Pro, Joy-Con L/R, keyboard, mouse, precision touchpad, touchscreen, pen |
 | Xbox One / Series transport | Presented through UMDF2 with the Windows `xinputhid` view; the USB wire protocol is not GIP | Implemented as a **GIP vendor-class device** over USB/IP (`045E:02EA` / `045E:0B12`), including the `[MS-GIPUSB]` envelope |
 | Switch | Switch Pro / Joy-Con / Switch 2 Pro over Bluetooth and USB descriptors, protocol data in the profile | Switch Pro / Joy-Con over USB with a code-side responder |
 | Keyboards / mice | `SubmitKeyboard` / `SubmitMouse` / `SubmitConsumer`, LED state, absolute mice, 103 real-device profiles | Two simple built-in personas used by GKME |
@@ -117,7 +117,7 @@ GKMD instead keeps the official usbip-win2 installer, the probe-only policy, the
 | Resource logical names | `HIDMaestro.*` | `GKMD.Resources.*` |
 | Runtime identifiers | `Global\HIDMaestro*`, `HIDMAESTRO_TIMEOUT_SCALE`, `HKLM\SOFTWARE\HIDMaestro*` | `Global\GKMD*`, `GKMD_TIMEOUT_SCALE`, `HKLM\SOFTWARE\GKMD*` |
 | Two-phase build | Required (build the native UMDF2 driver, companion, SWD helper and OpenVR driver for x64/ARM64 first, then the SDK) | Not required; resources are fixed files |
-| Version | `2.1.0` | `4.9.1.0` (follows GKME) |
+| Version | `2.1.0` | `4.11.0.0` (follows GKME) |
 | AOT / trimming | `IsAotCompatible=true`; source-generated JSON, `LibraryImport`, AOT analyzers fail the build on warnings; ships NativeAOT-ready | `PublishAot=true`; every released artifact is native and exported through the `gkmd_*` C ABI; reflection-based `System.Text.Json` in `GKLayoutLoader.cs` is suppressed locally |
 | ARM64 | Driver and usbip payloads for x64 and ARM64 in one DLL | Four NativeAOT builds; the Windows ARM64 build embeds only the ARM64 installer, and the payload is selected by OS architecture |
 | Host integration | Generic SDK | GKME compiles the sources into its own AOT image; consumers of the zip use the `gkmd_*` C ABI |
@@ -202,9 +202,31 @@ These are the 2.0.x and 2.1.0 changes that live entirely in the USB/IP transport
 - **Allocation-free submit path**: `WriteInputFrame` stores through the section's pointer, takes spans, orders the seqlock with one write barrier plus a release store, and keeps the `SetEvent` doorbells out of line; `SubmitRawReport` writes a frame with no fixed bytes straight from the caller's span; `SubmitState` resolves the six simple slots only for the extended codec and the XUSB GIP block, leaving the descriptor path to read the axes itself; and `HidReportBuilder.WriteBits` writes any 1–32-bit field with one masked read-modify-write instead of one pass per bit.
 - **In-order output delivery (2.1.0)**: an output ring slot's sequence number is zeroed behind a barrier before the slot is refilled, so a reader 64 packets behind cannot pass both checks on fields mixed from two packets.
 
+#### Upstream USB/IP fixes synced (2.2.0 → 2.4.1)
+
+These 2.2.0–2.4.1 changes live entirely in the USB/IP transport, sweep and device-answer layers, so they port without the 2.0 data model, the UMDF2 driver or new profiles:
+
+- **Connection-table retries** (`TcpConnectionOwner`): a lookup that finds no owner reads the table up to three times, and each reread's spare room doubles from 64 rows to 8192. Counters record the two ways a single read can fail, so a diagnostic miss says which it was.
+- **Attaches held by exited programs** (`EndConnectionsToExitedServers`): before an attach, the host controller's connections to GKMD ports of exited processes are ended. A program killed inside the import handshake otherwise holds the controller's attach path forever; ending that connection fails the handshake, the request returns, and later attaches no longer hang. Only a connection owned by the System process at one end, on a GKMD port at the other, whose server process already has an exit code, is ended.
+- **Liveness by connect**: the sweep no longer reads the TCP listener table (which can miss another process's loopback listener on some machines). It connects to every port whose answer decides a detach or a cancel, all at once, with `SIO_TCP_INITIAL_RTO` turning SYN retransmissions off. A dead port fails in under a millisecond inside the 1 s budget, so a process's first create no longer waits seconds.
+- **USB 2.0 port count**: the count comes from the host controller's root hub (ports that support USB 2.0 and not USB 3), falling back to the driver's rule over `NumberOfUsb20Ports` / `NumberOfUsb30Ports` when the hub does not answer. Only imports below SuperSpeed count. A create is refused by name before the attach when every port is full, and the attach checks again when it fails.
+- **Interrupt IN read length**: each parked interrupt IN URB keeps its `TransferBufferLength`; the input pump, protocol replies and queued-frame answers send no more bytes than it asked for.
+- **Extended-frame length**: a device with an HID interface sends an extended frame only at the declared length of the input report it names. Any other frame is not sent, and the last report keeps serving reads and `GET_REPORT(Input)`.
+- **No-ID output reports**: a descriptor without `0x85` items publishes report ID 0 and the whole data on interrupt OUT and `SET_REPORT`, instead of reading the first data byte as a report ID. Keyboards, mice and the raw Xbox 360 output therefore match what the UMDF2 driver puts in the ring.
+- **Precision touchpad, touchscreen and pen**: three new built-in personas, `precision-touchpad`, `touchscreen` and `pen`. `HidDescriptorBuilder` emits each digitizer descriptor and the feature answers Windows reads and writes at start (including the touchpad's 257-byte certification report). `GKController.SubmitTouch` / `SubmitPen` pack contacts and pen state from the descriptor, and `TouchDeviceMode` exposes the Device Mode Windows writes.
+- **1024-byte input lane**: GKMD has no UMDF2 driver, so it does not need upstream's separate wide-frames section; the input section's extended lane grows from 80 to 1024 bytes, carrying a 10-contact touchscreen's 104-byte report and a 257-byte feature answer whole. A multi-report touch submit hands each frame to the pump in turn through an in-process input-read event, so a later frame cannot overwrite an earlier one.
+
 One GKMD-specific change accompanies these: the server listens on its own `37286..37301`, clear of HIDMaestro's `18509..18524` / `28509..28524` and FlexInput's `18008`, so the two can run side by side without either taking the other's imports. If the range is full, it falls back to an OS-assigned loopback port.
 
 Not synced because they do not apply or are outside GKMD's pure USB/IP runtime: owner records and transport-index leases (identity/coexistence system), direct installation of usbip-win2's host controller and `HMUninstall` (GKMD keeps the official installer and the probe-only policy), the 2.0 data model, and the 2.1.0 driver-side work (power policy, host and clock priorities, removal retries, helper/`pnputil` waits, the xusb22 reader rule). The 2.1.0 USB/IP timing fixes that depend on the driver's frame cache or per-connection URB ownership are also not ported: a gamepad's pump still keeps a short queue and serves the oldest frame instead of replacing the frame no read took; an old connection clears its reads only after releasing the device, so a new import can claim in that window; an unlink still removes a parked read and answers `-ECONNRESET` rather than dropping an already-taken read's answer and returning status 0 after it; audio URBs do not carry their connection; and the attach layout probe and the TCP-table size are not cached. Upstream's ARM64 *driver* payloads stay unsynced for the same reason, but GKMD ships the upstream ARM64 *installer* in a separate ARM64 build of the same assembly, so Windows on Arm is supported.
+
+These 2.2.0–2.4.1 USB/IP-layer changes are also not in GKMD, because they depend on the 2.0 data model, the UMDF2 driver or profiles GKMD does not build:
+
+- **XUSB / GIP device functions**: upstream presents `xusbCompanion` and `xinputhid` profiles on USB/IP from model data (`usbFunction` / `gipFunction`); GKMD's Xbox 360 / One / Series personas already carry their own descriptors and GIP responder and have no matching JSON model.
+- **USB record ledger and node stamps**: `UsbRecords`, `UsbNodeStamp`, `UsbPresentation` and `UsbipRemoval` serve 2.0 owner records, `xinputhid` naming and uninstall; GKMD has no uninstall API and no device records.
+- **usbip-win2 root-hub filter**: 2.4.0 runs usbip-win2's filter on its own host controller's root hub and gates attaches while it restarts; GKMD uses the official installer and registers no filter.
+- **PID block**: `UsbipEmulatedDevice.Pid` serves the FFB feature block for profiles with the PID usage page; GKMD's static profiles contain no PID device.
+- **HID-collection and first-install waits after a create**: they depend on `DeviceOrchestrator`'s PnP observation; GKMD returns the controller once the attach returns.
 
 #### Upstream work after 1.12.0 not synced (1.12.0 → 2.1.0)
 

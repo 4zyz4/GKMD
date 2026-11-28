@@ -54,6 +54,9 @@ public sealed class GKProfileBuilder
     private int[]? _buttonMap;
     private int[]? _triggerButtons;
     private Dictionary<string, string>? _axisMap;
+    private Internal.TouchSpec? _touch;
+    private Internal.PenSpec? _pen;
+    private System.Collections.Generic.List<Internal.FeatureAnswerSpec>? _featureAnswers;
 
     /// <summary>Set the profile ID slug (must be unique if registered with a context).</summary>
     public GKProfileBuilder Id(string id) { _id = id; return this; }
@@ -127,6 +130,14 @@ public sealed class GKProfileBuilder
         Descriptor(builder.Build());
         bool hasRid = builder.DescriptorContainsReportId();
         _inputReportSize = builder.InputReportByteSize + (hasRid ? 1 : 0);
+        _touch = builder.Touch;
+        _pen = builder.PenSpec;
+        if (builder.FeatureAnswers.Count > 0)
+        {
+            _featureAnswers = new System.Collections.Generic.List<Internal.FeatureAnswerSpec>(builder.FeatureAnswers.Count);
+            foreach (var (id, data, notify) in builder.FeatureAnswers)
+                _featureAnswers.Add(new Internal.FeatureAnswerSpec { ReportId = id, Data = data, Notify = notify });
+        }
         return this;
     }
 
@@ -170,6 +181,9 @@ public sealed class GKProfileBuilder
         _buttonMap = source.ButtonMap;
         _triggerButtons = source.Inner.TriggerButtons;
         _axisMap = source.AxisMap;
+        _touch = source.Inner.Touch;
+        _pen = source.Inner.Pen;
+        _featureAnswers = source.Inner.FeatureAnswers;
         return this;
     }
 
@@ -200,6 +214,9 @@ public sealed class GKProfileBuilder
             ButtonMap = _buttonMap,
             TriggerButtons = _triggerButtons,
             AxisMap = _axisMap,
+            Touch = _touch,
+            Pen = _pen,
+            FeatureAnswers = _featureAnswers,
         };
 
         return new GKProfile(inner);
