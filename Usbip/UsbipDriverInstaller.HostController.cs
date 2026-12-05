@@ -347,7 +347,7 @@ internal static partial class UsbipDriverInstaller
                     if (i == keep) continue;
                     progress?.Invoke($"Removing a leftover USB host controller ({present[i].InstanceId})...");
                     if (!UnregisterHostController(present[i].InstanceId) ||
-                        !WaitForDevNodeGone(present[i].InstanceId, 10_000))
+                        !WaitForDevNodeGone(present[i].InstanceId, 60_000))
                         throw new InvalidOperationException(
                             $"usbip-win2 host controllers ({string.Join(", ", present.ConvertAll(c => c.InstanceId))}) " +
                             $"are present with no driver, and the leftover {present[i].InstanceId} could not be " +
