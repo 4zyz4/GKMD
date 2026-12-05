@@ -92,6 +92,37 @@ internal static partial class UsbipDriverInstaller
         return UsbipInstallResult.Cancelled;
     }
 
+    /// <summary>There is no versioned transport to upgrade: loading the
+    /// running kernel's <c>vhci_hcd</c> is the whole install.</summary>
+    public static UsbipInstallResult Upgrade(Action<string>? progress = null) =>
+        Install(progress, interactive: true);
+
+    /// <summary>The in-kernel <c>vhci_hcd</c> belongs to the running kernel,
+    /// not to GKMD. Unloading it could break every other USB/IP user on the
+    /// machine, so the SDK does not do it.</summary>
+    public static UsbipInstallResult Uninstall(Action<string>? progress, bool force) =>
+        throw new PlatformNotSupportedException(
+            "Linux uses the kernel's own vhci_hcd module. GKMD does not unload it; " +
+            "unload it with 'sudo rmmod vhci_hcd' if no USB/IP device is in use.");
+
+    /// <summary>A read-only snapshot of the transport.</summary>
+    internal static GKUsbipBackendStatus GetStatus()
+    {
+        bool available = VhciClient.IsAvailable();
+        return new GKUsbipBackendStatus
+        {
+            IsAvailable = available,
+            Transport = "vhci_hcd",
+            Abi = available ? "in-kernel" : null,
+            PackageVersion = null,
+            IsPinnedPackage = true,
+            NeedsUpgrade = false,
+            NeedsReboot = false,
+            FilterState = GKUsbipFilterState.None,
+            FilterImagePath = null,
+        };
+    }
+
     /// <summary>Run modprobe, directly first (works when root, which needs
     /// no helper) and through pkexec when asked to elevate. The module file
     /// is <c>vhci-hcd.ko</c>; kmod treats the underscore form as the same

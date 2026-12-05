@@ -2,11 +2,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32;
 
@@ -46,6 +48,12 @@ internal static partial class UsbipDriverInstaller
     /// <summary>usbip-win2's hardware id for its root-enumerated host
     /// controller. The INF matches this exact id.</summary>
     private const string UdeHardwareId = @"ROOT\USBIP_WIN2\UDE";
+
+    /// <summary>An additional hardware id written only on the host
+    /// controller devnode GKMD registered itself. It is what a removal uses
+    /// to tell GKMD's own controller from one another program installed
+    /// (<see cref="OwnerHardwareId"/> is stamped on both).</summary>
+    private const string OwnedHardwareId = @"ROOT\GKMD_OWNED_UDE";
 
     /// <summary>Machine-wide lock over the install, repair and registration
     /// of the transport. Two programs must never register one devnode each;
@@ -87,9 +95,10 @@ internal static partial class UsbipDriverInstaller
     }
 
     /// <summary>One root-enumerated host controller devnode: its instance
-    /// id, whether it is in the tree now, and whether Windows has a driver
-    /// bound to it.</summary>
-    internal readonly record struct HostController(string InstanceId, bool Present, bool HasDriver);
+    /// id, whether it is in the tree now, whether Windows has a driver bound
+    /// to it, and whether GKMD registered it (it carries
+    /// <c>ROOT\GKMD_OWNED_UDE</c>).</summary>
+    internal readonly record struct HostController(string InstanceId, bool Present, bool HasDriver, bool Owned = false);
 
     /// <summary>Registering a PnP devnode and putting a kernel driver on it
     /// both need an elevated process. The vendor installer raised UAC itself;
@@ -169,10 +178,11 @@ internal static partial class UsbipDriverInstaller
             : System.Text.Encoding.UTF8.GetString(raw);
     }
 
-    /// <summary>The install itself, under the machine-wide transport lock.
-    /// The caller has already found the transport unusable. Returns true when
-    /// the driver install asked Windows for a restart.</summary>
-    internal static bool EnsureTransportInstalled(Action<string>? progress)
+    /// <summary>The install or upgrade itself, under the machine-wide
+    /// transport lock. The caller has already found the transport unusable,
+    /// or asked for an explicit upgrade. Returns true when the driver install
+    /// asked Windows for a restart.</summary>
+    internal static bool EnsureTransportInstalled(Action<string>? progress, bool forceUpgrade = false)
     {
         RequireElevation();
         string arch = ArchitectureName;
@@ -199,7 +209,8 @@ internal static partial class UsbipDriverInstaller
         {
             // Read the machine again under the lock: another program may have
             // finished an install while this one waited.
-            if (VhciClient.IsAvailable() && VhciClient.IsCurrentAbi()) return false;
+            if (!forceUpgrade && VhciClient.IsAvailable() && VhciClient.IsCurrentAbi()) return false;
+            if (forceUpgrade && VhciClient.IsAvailable() && IsPinnedInstalled()) return false;
 
             var present = new List<HostController>();
             var driven = new List<HostController>();
@@ -215,6 +226,11 @@ internal static partial class UsbipDriverInstaller
                 progress?.Invoke("Registering the USB host controller...");
                 string inf = StageUdePackage();
                 string instance = RegisterHostController();
+                List<string>? before = UdePackageNames();
+                var record = new UsbipInstallRecord(
+                    instance, true, PinnedDriverVer(), null, false,
+                    before?.ToArray() ?? Array.Empty<string>(), DateTime.UtcNow, SdkVersion);
+                UsbipInstallRecord.Write(record);
                 bool installed = false;
                 bool timedOut = false;
                 try
@@ -224,6 +240,7 @@ internal static partial class UsbipDriverInstaller
                     if (!installed)
                         throw new InvalidOperationException(
                             "The usbip-win2 host controller driver install failed: " + error);
+                    RecordPackage(record, instance, before);
                     return reboot;
                 }
                 catch
@@ -240,41 +257,68 @@ internal static partial class UsbipDriverInstaller
 
             if (driven.Count > 0)
             {
-                if (VhciClient.IsAvailable())
+                // A pinned controller whose interface stopped answering is a
+                // cheap repair, not a reinstall.
+                if (forceUpgrade && !VhciClient.IsAvailable())
                 {
-                    // The interface answers an ABI this build speaks: nothing
-                    // to do. (The fast path above normally catches this; this
-                    // covers a race between the two reads.)
-                    if (VhciClient.IsCurrentAbi()) return false;
-                }
-                else
-                {
-                    // A controller with a driver but no device interface is
-                    // the cheap repair: restart the devnode. A restart that
-                    // does not bring the interface back is not something a
-                    // driver install can fix without risking a hang.
                     progress?.Invoke("Repairing the existing USB transport...");
-                    if (!TryRestartHostController(progress) || !VhciClient.IsAvailable())
-                        throw new InvalidOperationException(
-                            "usbip-win2's host controller is installed but not answering, and " +
-                            "restarting it did not recover it. Repair or reinstall usbip-win2, or " +
-                            "restart Windows, and try again.");
+                    TryRestartHostController(progress);
+                }
+                if (forceUpgrade && IsPinnedInstalled() && VhciClient.IsAvailable()) return false;
+
+                if (!forceUpgrade)
+                {
+                    if (VhciClient.IsAvailable())
+                    {
+                        // The interface answers an ABI this build speaks:
+                        // nothing to do. (The fast path above normally catches
+                        // this; this covers a race between the two reads.)
+                        if (VhciClient.IsCurrentAbi()) return false;
+                    }
+                    else
+                    {
+                        // A controller with a driver but no device interface is
+                        // the cheap repair: restart the devnode. A restart that
+                        // does not bring the interface back is not something a
+                        // driver install can fix without risking a hang.
+                        progress?.Invoke("Repairing the existing USB transport...");
+                        if (!TryRestartHostController(progress) || !VhciClient.IsAvailable())
+                            throw new InvalidOperationException(
+                                "usbip-win2's host controller is installed but not answering, and " +
+                                "restarting it did not recover it. Repair or reinstall usbip-win2, or " +
+                                "restart Windows, and try again.");
+                        if (VhciClient.IsCurrentAbi()) return false;
+                    }
                 }
 
                 // The interface is present but its IOCTL ABI is not one this
-                // build speaks: an older usbip-win2. Put the pinned package on
-                // the devnode, unless a device is still attached through it.
+                // build speaks, or the caller asked for the pinned release. Put
+                // the pinned package on the devnode, unless a device is still
+                // attached through it.
                 int imports = VhciClient.GetImportedDevices().Count;
                 if (imports > 0)
                     throw new InvalidOperationException(
-                        $"An older usbip-win2 host controller has {imports} attached device(s). Detach " +
-                        "them, then run InstallUsbipBackend again.");
+                        $"The usbip-win2 host controller has {imports} attached device(s). Detach " +
+                        "them, then run the install or upgrade again.");
 
-                progress?.Invoke("Updating the existing USB transport...");
+                HostController target = driven[0];
+                foreach (HostController controller in driven)
+                    if (controller.Owned) { target = controller; break; }
+
+                progress?.Invoke(forceUpgrade
+                    ? "Upgrading the existing USB transport..."
+                    : "Updating the existing USB transport...");
                 string inf = StageUdePackage();
+                List<string>? before = UdePackageNames();
+                var record = new UsbipInstallRecord(
+                    target.InstanceId, target.Owned || IsOwnedInstance(target.InstanceId),
+                    PinnedDriverVer(), null, false,
+                    before?.ToArray() ?? Array.Empty<string>(), DateTime.UtcNow, SdkVersion);
+                UsbipInstallRecord.Write(record);
                 if (!ForceInstallDriver(inf, out bool reboot, out _, out string error))
                     throw new InvalidOperationException(
                         "The usbip-win2 host controller driver update failed: " + error);
+                RecordPackage(record, target.InstanceId, before);
                 return reboot;
             }
 
@@ -288,14 +332,99 @@ internal static partial class UsbipDriverInstaller
             // install was cut short between registration and the driver. Put
             // the package on it instead of registering another.
             progress?.Invoke("Finishing the interrupted USB host controller install...");
+            HostController missing = present[0];
             string inf2 = StageUdePackage();
+            List<string>? before2 = UdePackageNames();
+            var record2 = new UsbipInstallRecord(
+                missing.InstanceId, missing.Owned || IsOwnedInstance(missing.InstanceId),
+                PinnedDriverVer(), null, false,
+                before2?.ToArray() ?? Array.Empty<string>(), DateTime.UtcNow, SdkVersion);
+            UsbipInstallRecord.Write(record2);
             if (!ForceInstallDriver(inf2, out bool reboot2, out _, out string error2))
                 throw new InvalidOperationException(
                     "The usbip-win2 host controller driver install failed: " + error2);
+            RecordPackage(record2, missing.InstanceId, before2);
             return reboot2;
         }
         finally { mutex.ReleaseMutex(); }
     }
+
+    /// <summary>Complete a record with the package the install put on and
+    /// whether that package was new to the driver store.</summary>
+    private static void RecordPackage(UsbipInstallRecord record, string instance, List<string>? before)
+    {
+        string? oem = DriverInfPathOf(instance);
+        bool added = oem != null && before != null &&
+                     !before.Exists(p => p.Equals(oem, StringComparison.OrdinalIgnoreCase));
+        UsbipInstallRecord.Write(record with { OemInf = oem, PackageAdded = added });
+    }
+
+    /// <summary>The published names (oemNN.inf) of every usbip2_ude package
+    /// in the driver store, or null when the listing cannot be read. The
+    /// published name is matched by its oemNN.inf shape, so the result does
+    /// not depend on the language pnputil prints in.</summary>
+    private static List<string>? UdePackageNames()
+    {
+        try
+        {
+            var psi = new ProcessStartInfo("pnputil.exe", "/enum-drivers")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return null;
+            string output = p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(TimeoutScale.Apply(30_000)))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return null;
+            }
+            var names = new List<string>();
+            string? current = null;
+            foreach (string raw in output.Split('\n'))
+            {
+                string line = raw.Trim();
+                var match = Regex.Match(line, @"\boem\d+\.inf\b", RegexOptions.IgnoreCase);
+                if (match.Success) { current = match.Value; continue; }
+                if (current != null && line.Contains("usbip2_ude.inf", StringComparison.OrdinalIgnoreCase))
+                    names.Add(current);
+            }
+            return names;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Run pnputil from System32 with a bounded wait.</summary>
+    private static int RunPnputil(string arguments)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "pnputil.exe"), arguments)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+            using var p = Process.Start(psi);
+            if (p == null) return -1;
+            _ = p.StandardOutput.ReadToEndAsync();
+            _ = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(TimeoutScale.Apply(60_000)))
+            {
+                try { p.Kill(entireProcessTree: true); } catch { }
+                return -1;
+            }
+            return p.ExitCode;
+        }
+        catch { return -1; }
+    }
+
+    private static string SdkVersion =>
+        typeof(UsbipDriverInstaller).Assembly.GetName().Version?.ToString() ?? "";
 
     /// <summary>Every <c>ROOT\USB</c> devnode whose hardware ids carry
     /// usbip-win2's, present or not, with whether it is present and whether a
@@ -310,13 +439,67 @@ internal static partial class UsbipDriverInstaller
             if (!present && CM_Locate_DevNodeW(out devInst, id, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS) continue;
 
             bool isUde = false;
+            bool owned = false;
             foreach (string hw in GetMultiSz(devInst, CM_DRP_HARDWAREID))
-                if (hw.IndexOf("USBIP_WIN2", StringComparison.OrdinalIgnoreCase) >= 0) { isUde = true; break; }
+            {
+                if (hw.IndexOf("USBIP_WIN2", StringComparison.OrdinalIgnoreCase) >= 0) isUde = true;
+                else if (string.Equals(hw, OwnedHardwareId, StringComparison.OrdinalIgnoreCase)) owned = true;
+            }
             if (!isUde) continue;
 
-            found.Add(new HostController(id, present, DriverInfPathOf(devInst) != null));
+            found.Add(new HostController(id, present, DriverInfPathOf(devInst) != null, owned));
         }
         return found;
+    }
+
+    /// <summary>True when the devnode carries <c>ROOT\GKMD_OWNED_UDE</c>,
+    /// the mark only a devnode GKMD registered has. Present or not.</summary>
+    internal static bool IsOwnedInstance(string instanceId)
+    {
+        uint devInst;
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS &&
+            CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
+            return false;
+        return Array.Exists(GetMultiSz(devInst, CM_DRP_HARDWAREID),
+            h => h.Equals(OwnedHardwareId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>The published INF the first present, driven host controller
+    /// runs, or null.</summary>
+    internal static string? FirstDrivenInf()
+    {
+        foreach (HostController controller in HostControllers())
+        {
+            if (!controller.Present || !controller.HasDriver) continue;
+            if (CM_Locate_DevNodeW(out uint devInst, controller.InstanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+                continue;
+            string? inf = GetStringProperty(devInst, DEVPKEY_Device_DriverInfPath);
+            if (!string.IsNullOrEmpty(inf)) return inf;
+        }
+        return null;
+    }
+
+    /// <summary>True when the first present, driven host controller runs the
+    /// pinned package this build carries.</summary>
+    internal static bool IsPinnedInstalled()
+    {
+        string? inf = FirstDrivenInf();
+        return inf != null && IsPinnedPackage(inf);
+    }
+
+    /// <summary>The DriverVer of the package the first present, driven host
+    /// controller runs, or null.</summary>
+    internal static string? InstalledPackageVersion()
+    {
+        string? inf = FirstDrivenInf();
+        if (inf == null) return null;
+        try
+        {
+            string path = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF", Path.GetFileName(inf));
+            return File.Exists(path) ? DriverVerOf(ReadInfText(path)) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Register the host controller's devnode, as devnode.exe does
@@ -339,7 +522,7 @@ internal static partial class UsbipDriverInstaller
             // usbip-win2's id first, so driver matching is what devnode.exe
             // gets. The GKMD stamp after it is the one StampOne adds to a host
             // controller another installer registered.
-            byte[] ids = MultiSzToBytes(new[] { UdeHardwareId, OwnerHardwareId });
+            byte[] ids = MultiSzToBytes(new[] { UdeHardwareId, OwnerHardwareId, OwnedHardwareId });
             if (!SetupDiSetDeviceRegistryPropertyW(set, ref data, SPDRP_HARDWAREID, ids, (uint)ids.Length))
                 throw new InvalidOperationException(
                     $"Writing the host controller's hardware ids failed ({Marshal.GetLastWin32Error()}).");
@@ -598,6 +781,17 @@ internal static partial class UsbipDriverInstaller
     {
         string? inf = GetStringProperty(devInst, DEVPKEY_Device_DriverInfPath);
         return string.IsNullOrEmpty(inf) ? null : inf;
+    }
+
+    /// <summary>The published INF (oemNN.inf) the devnode's driver came
+    /// from, present or not, or null.</summary>
+    private static string? DriverInfPathOf(string instanceId)
+    {
+        uint devInst;
+        if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS &&
+            CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
+            return null;
+        return DriverInfPathOf(devInst);
     }
 
     private static string? GetStringProperty(uint devInst, DEVPROPKEY key)

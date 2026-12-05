@@ -752,6 +752,35 @@ internal static partial class UsbipDriverInstaller
         catch { return null; }
     }
 
+    /// <summary>Where the root-hub filter stands, for the status query. A
+    /// read-only pass: it does not create the service, write UpperFilters or
+    /// restart a hub.</summary>
+    internal static GKUsbipFilterState GetFilterState()
+    {
+        bool waiting = false;
+        foreach (uint controller in DrivenHostControllerNodes())
+        {
+            // The filter ships with the pinned host controller release only.
+            string? inf = GetStringProperty(controller, DEVPKEY_Device_DriverInfPath);
+            if (inf != null && !IsPinnedPackage(inf)) return GKUsbipFilterState.Unavailable;
+
+            if (CM_Get_Child(out uint hub, controller, 0) != CR_SUCCESS) continue;
+            string[] stack = GetStackProperty(hub);
+            if (Array.Exists(stack, d =>
+                    d.Equals(VendorHubFilterDriver, StringComparison.OrdinalIgnoreCase) ||
+                    IsOwnFilterDriver(d)))
+                return GKUsbipFilterState.Loaded;
+
+            string[] upper = GetMultiSz(hub, CM_DRP_UPPERFILTERS);
+            if (Array.Exists(upper, IsOwnFilter) ||
+                Array.Exists(upper, f => f.Equals(VendorHubFilterService, StringComparison.OrdinalIgnoreCase)))
+                waiting = true;
+        }
+        if (HubFilterFailed()) return GKUsbipFilterState.Failed;
+        if (waiting) return GKUsbipFilterState.Waiting;
+        return GKUsbipFilterState.None;
+    }
+
     /// <summary>A multi-line snapshot for the install probe: each driven host
     /// controller's root hub, its UpperFilters and driver stack, and the
     /// filter service and image.</summary>

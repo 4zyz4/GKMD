@@ -103,6 +103,17 @@ typedef struct GkmdGamepadState
     uint8_t  headphones_connected;
 } GkmdGamepadState;
 
+/* State of the USB/IP transport, filled by gkmd_context_backend_status.
+ * filter_state: 0 none, 1 loaded, 2 waiting, 3 unavailable, 4 failed. */
+typedef struct GkmdBackendStatus
+{
+    int32_t available;
+    int32_t is_pinned;
+    int32_t needs_upgrade;
+    int32_t needs_reboot;
+    int32_t filter_state;
+} GkmdBackendStatus;
+
 #pragma pack(pop)
 
 typedef void (*GkmdOutputCallback)(
@@ -124,7 +135,18 @@ GKMD_API void* gkmd_context_create(void);
 GKMD_API void  gkmd_context_destroy(void* context);
 
 GKMD_API int gkmd_context_is_backend_available(void);
+
+/* install: install if absent, or repair a present controller that stopped
+ * answering. A supported older usbip-win2 stays usable; upgrade moves it to
+ * the pinned package. uninstall removes only what GKMD installed; force = 1
+ * also removes the controller while devices are attached. Both install and
+ * upgrade need elevation. uninstall returns -1 on Linux. */
 GKMD_API int gkmd_context_install_backend(void);
+GKMD_API int gkmd_context_upgrade_backend(void);
+GKMD_API int gkmd_context_uninstall_backend(int32_t force);
+GKMD_API int gkmd_context_backend_status(GkmdBackendStatus* status);
+GKMD_API int gkmd_context_backend_abi(uint8_t* buffer, int32_t capacity);
+GKMD_API int gkmd_context_backend_package_version(uint8_t* buffer, int32_t capacity);
 
 GKMD_API int gkmd_context_load_default_profiles(void* context);
 GKMD_API int gkmd_context_profile_count(void* context);

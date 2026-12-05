@@ -213,6 +213,74 @@ internal static partial class UsbipDriverInstaller
         }
     }
 
+    /// <summary>Move a supported older usbip-win2 to the pinned 0.9.8.1
+    /// package this build carries, or install it when nothing is present.
+    /// Older releases stay usable and are still detected by
+    /// <see cref="EnsureInstalled"/>; this is the explicit upgrade behind
+    /// <see cref="GKUsbipBackendStatus.NeedsUpgrade"/> and the filter. The
+    /// host controller must have no attached devices: a driver change under a
+    /// live import would disconnect the program that holds it.</summary>
+    public static UsbipInstallResult Upgrade(Action<string>? progress = null)
+    {
+        lock (s_lock)
+        {
+            if (NeedsRebootThisBoot())
+                return UsbipInstallResult.RebootRequired;
+
+            if (IsInstalled && IsPinnedInstalled())
+            {
+                ClearNeedsRebootMarker();
+                StampOwnerHardwareId();
+                EnsureHubFilter(progress);
+                return UsbipInstallResult.Success;
+            }
+
+            progress?.Invoke($"正在升级 USB 传输驱动（usbip-win2 {Version}，{ArchitectureName}）...");
+            bool reboot = EnsureTransportInstalled(progress, forceUpgrade: true);
+            if (reboot)
+            {
+                MarkNeedsReboot();
+                progress?.Invoke("升级完成，需要重启电脑。");
+                return UsbipInstallResult.RebootRequired;
+            }
+
+            progress?.Invoke("正在检查 USBip 驱动...");
+            if (WaitForCurrentAbi(progress, 60_000))
+            {
+                ClearNeedsRebootMarker();
+                StampOwnerHardwareId();
+                EnsureHubFilter(progress);
+                progress?.Invoke("USB audio transport ready.");
+                return UsbipInstallResult.Success;
+            }
+
+            MarkNeedsReboot();
+            return UsbipInstallResult.RebootRequired;
+        }
+    }
+
+    /// <summary>A read-only snapshot of the transport, for the host UI and
+    /// the C ABI. Never installs, repairs or changes anything.</summary>
+    internal static GKUsbipBackendStatus GetStatus()
+    {
+        bool available = VhciClient.IsAvailable();
+        string? abi = available ? VhciClient.InstalledLayout() : null;
+        string? inf = available ? FirstDrivenInf() : null;
+        bool pinned = inf != null && IsPinnedPackage(inf);
+        return new GKUsbipBackendStatus
+        {
+            IsAvailable = available,
+            Transport = "usbip-win2",
+            Abi = abi,
+            PackageVersion = inf != null ? InstalledPackageVersion() : null,
+            IsPinnedPackage = pinned,
+            NeedsUpgrade = available && abi != null && !pinned,
+            NeedsReboot = NeedsRebootThisBoot(),
+            FilterState = GetFilterState(),
+            FilterImagePath = File.Exists(HubFilterImagePath) ? HubFilterImagePath : null,
+        };
+    }
+
     private static string RebootRequiredMessage() =>
         $"usbip-win2 {Version} was installed, but Windows will not finish loading the new " +
         "USB transport until the next boot. Reboot, then create the controller again.";

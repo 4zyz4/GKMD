@@ -12,8 +12,14 @@ It checks, in order:
 4. `Install()` (idempotent on a machine that already has the transport);
 5. the root-hub filter (`GKMDUsbipFilter`) service, image, `UpperFilters` and
    driver stack;
-6. with `--attach`, a DualSense controller is created through the filtered
-   hub and its PnP devices are printed, including the `MEDIA` audio interface.
+6. `GetUsbipBackendStatus()` before and after each step;
+7. with `--attach`, a DualSense controller is created through the filtered
+   hub and its PnP devices are printed, including the `MEDIA` audio interface;
+8. with `--upgrade`, `UpgradeUsbipBackend()` is run (a no-op on the pinned
+   package);
+9. with `--uninstall`, `UninstallUsbipBackend()` is run at the end, and the
+   probe checks that the transport, host controller devnode and filter are
+   gone. Add `--force` to allow attached devices.
 
 Run it from an **elevated** shell for the staging and install checks. Without
 elevation it still lists the resources and controllers and skips staging.
@@ -31,6 +37,9 @@ dotnet run --project tools/UsbipInstallProbe
 
 # Also attach a DualSense through the filtered hub and print its PnP devices
 dotnet run --project tools/UsbipInstallProbe -- --attach
+
+# Status/upgrade, then a full install + uninstall cycle
+dotnet run --project tools/UsbipInstallProbe -- --upgrade --uninstall
 ```
 
 To launch an elevated run without changing the current shell:

@@ -87,6 +87,20 @@ public unsafe struct GkmdGamepadState
     public byte HeadphonesConnected;
 }
 
+/// <summary>State of the USB/IP transport, filled by
+/// <c>gkmd_context_backend_status</c>. Filter_state matches
+/// <see cref="GKMD.GKUsbipFilterState"/>: 0 none, 1 loaded, 2 waiting,
+/// 3 unavailable, 4 failed.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct GkmdBackendStatus
+{
+    public int Available;
+    public int IsPinned;
+    public int NeedsUpgrade;
+    public int NeedsReboot;
+    public int FilterState;
+}
+
 /// <summary>Callback invoked on the controller's output thread for every
 /// rumble / haptic / FFB / LED packet. The data pointer is only valid for
 /// the duration of the call.</summary>
@@ -203,6 +217,59 @@ public static unsafe class GKMDNative
             GKContext.InstallUsbipBackend(null);
             return 0;
         }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "gkmd_context_upgrade_backend")]
+    public static int ContextUpgradeBackend()
+    {
+        try
+        {
+            GKContext.UpgradeUsbipBackend(null);
+            return 0;
+        }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "gkmd_context_uninstall_backend")]
+    public static int ContextUninstallBackend(int force)
+    {
+        try
+        {
+            GKContext.UninstallUsbipBackend(null, force != 0);
+            return 0;
+        }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "gkmd_context_backend_status")]
+    public static int ContextBackendStatus(GkmdBackendStatus* status)
+    {
+        try
+        {
+            if (status == null) { SetError("status is NULL"); return -1; }
+            var s = GKContext.GetUsbipBackendStatus();
+            status->Available = s.IsAvailable ? 1 : 0;
+            status->IsPinned = s.IsPinnedPackage ? 1 : 0;
+            status->NeedsUpgrade = s.NeedsUpgrade ? 1 : 0;
+            status->NeedsReboot = s.NeedsReboot ? 1 : 0;
+            status->FilterState = (int)s.FilterState;
+            return 0;
+        }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "gkmd_context_backend_abi")]
+    public static int ContextBackendAbi(byte* buffer, int capacity)
+    {
+        try { return WriteUtf8(GKContext.GetUsbipBackendStatus().Abi ?? "", buffer, capacity); }
+        catch (Exception ex) { return Fail(ex); }
+    }
+
+    [UnmanagedCallersOnly(EntryPoint = "gkmd_context_backend_package_version")]
+    public static int ContextBackendPackageVersion(byte* buffer, int capacity)
+    {
+        try { return WriteUtf8(GKContext.GetUsbipBackendStatus().PackageVersion ?? "", buffer, capacity); }
         catch (Exception ex) { return Fail(ex); }
     }
 

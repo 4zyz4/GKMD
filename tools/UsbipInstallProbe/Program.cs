@@ -25,6 +25,7 @@ internal static class Program
         Console.WriteLine($"process    : {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}");
         Console.WriteLine($"bundled    : {UsbipDriverInstaller.BundledArchitecture ?? "<none>"}");
         Console.WriteLine($"transport  : available={GKContext.IsUsbipBackendAvailable}");
+        PrintStatus("status before");
         Console.WriteLine();
 
         Check(UsbipDriverInstaller.BundledArchitecture == ExpectedArchitecture(),
@@ -114,6 +115,7 @@ internal static class Program
                 UsbipDriverInstaller.EnsureHubFilter();
                 Console.Write(UsbipDriverInstaller.DescribeHubFilter());
                 Console.WriteLine($"last pass: {UsbipDriverInstaller.LastHubFilterPass}");
+                PrintStatus("status after install");
             }
 
             if (args.Contains("--attach", StringComparer.OrdinalIgnoreCase))
@@ -170,9 +172,58 @@ internal static class Program
             }
         }
 
+        if (args.Contains("--upgrade", StringComparer.OrdinalIgnoreCase))
+        {
+            Console.WriteLine();
+            Console.WriteLine("upgrade:");
+            try
+            {
+                GKContext.UpgradeUsbipBackend(Console.WriteLine);
+                Check(true, "UpgradeUsbipBackend completed");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "UpgradeUsbipBackend failed: " + ex.Message);
+            }
+            PrintStatus("status after upgrade");
+        }
+
+        if (args.Contains("--uninstall", StringComparer.OrdinalIgnoreCase))
+        {
+            Console.WriteLine();
+            Console.WriteLine("uninstall:");
+            try
+            {
+                GKContext.UninstallUsbipBackend(Console.WriteLine,
+                    args.Contains("--force", StringComparer.OrdinalIgnoreCase));
+                Check(true, "UninstallUsbipBackend completed");
+            }
+            catch (UsbipRebootRequiredException ex)
+            {
+                Console.WriteLine("reboot required: " + ex.Message);
+                Check(true, "UninstallUsbipBackend needs a reboot");
+            }
+            catch (Exception ex)
+            {
+                Check(false, "UninstallUsbipBackend failed: " + ex.Message);
+            }
+            PrintStatus("status after uninstall");
+            Check(!GKContext.IsUsbipBackendAvailable, "the transport is gone after uninstall");
+            Check(UsbipDriverInstaller.HostControllers().Count == 0,
+                "no host controller devnode is left after uninstall");
+        }
+
         Console.WriteLine();
         Console.WriteLine(s_failures == 0 ? "ALL PASS" : $"{s_failures} FAILURE(S)");
         return s_failures == 0 ? 0 : 1;
+    }
+
+    private static void PrintStatus(string label)
+    {
+        var s = GKContext.GetUsbipBackendStatus();
+        Console.WriteLine($"{label}: available={s.IsAvailable} transport={s.Transport} " +
+                          $"abi={s.Abi ?? "-"} pinned={s.IsPinnedPackage} needsUpgrade={s.NeedsUpgrade} " +
+                          $"needsReboot={s.NeedsReboot} filter={s.FilterState} image={s.FilterImagePath ?? "-"}");
     }
 
     private static void Check(bool ok, string what)

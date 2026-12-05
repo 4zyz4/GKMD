@@ -64,13 +64,15 @@ public sealed class GKContext : IDisposable
     /// probe: requires no admin and installs nothing.</summary>
     public static bool IsUsbipBackendAvailable => Internal.Usbip.UsbipBackend.IsAvailable;
 
-    /// <summary>Issue #39: install/upgrade the USB transport now. On Windows
-    /// this registers the host controller devnode and installs the bundled
-    /// signed driver package through PnP (no vendor installer, no wizard); on
-    /// Linux it loads <c>vhci_hcd</c> through <c>modprobe</c> (through
-    /// <c>pkexec</c> when this process is not root). Programmatic counterpart
-    /// of the UI's install button. Idempotent, requires elevation, and reports
-    /// progress through <paramref name="progress"/>.</summary>
+    /// <summary>Issue #39: install the USB transport if it is absent, or
+    /// repair a present one that is not answering. On Windows this registers
+    /// the host controller devnode and installs the bundled signed driver
+    /// package through PnP (no vendor installer, no wizard); on Linux it loads
+    /// <c>vhci_hcd</c> through <c>modprobe</c> (through <c>pkexec</c> when this
+    /// process is not root). A supported older usbip-win2 stays usable and is
+    /// not moved; call <see cref="UpgradeUsbipBackend"/> for that. Idempotent,
+    /// requires elevation, and reports progress through
+    /// <paramref name="progress"/>.</summary>
     public static void InstallUsbipBackend(Action<string>? progress = null)
     {
 #if GKMD_WINDOWS
@@ -87,6 +89,55 @@ public sealed class GKContext : IDisposable
                 result == Internal.Usbip.UsbipInstallResult.RebootRequired
                     ? "The USB/IP transport was installed but a reboot is required before it can be used."
                     : "The USB/IP transport install did not complete.");
+    }
+
+    /// <summary>A read-only snapshot of the USB/IP transport: presence, the
+    /// IOCTL ABI the installed driver speaks (<c>0.9.8.1</c>,
+    /// <c>0.9.8.0</c>, <c>0.9.7.x</c> or <c>in-kernel</c>), whether it is the
+    /// pinned package, whether <see cref="UpgradeUsbipBackend"/> would change
+    /// it, whether a reboot is pending, and where the root-hub filter stands.
+    /// Needs neither elevation nor any change to the machine.</summary>
+    public static GKUsbipBackendStatus GetUsbipBackendStatus() =>
+        Internal.Usbip.UsbipDriverInstaller.GetStatus();
+
+    /// <summary>Move a supported older usbip-win2 to the pinned 0.9.8.1
+    /// release this build carries, or install it when nothing is present. The
+    /// host controller must have no attached devices. On Linux this is the
+    /// same as <see cref="InstallUsbipBackend"/>: the kernel's
+    /// <c>vhci_hcd</c> has no versioned package. Requires elevation.</summary>
+    public static void UpgradeUsbipBackend(Action<string>? progress = null)
+    {
+        var result = Internal.Usbip.UsbipDriverInstaller.Upgrade(progress);
+        if (result != Internal.Usbip.UsbipInstallResult.Success)
+            throw new InvalidOperationException(
+                result == Internal.Usbip.UsbipInstallResult.RebootRequired
+                    ? "The USB/IP transport was upgraded but a reboot is required before the new driver is used."
+                    : "The USB/IP transport upgrade did not complete.");
+    }
+
+    /// <summary>Remove what GKMD installed of the USB/IP transport: its
+    /// root-hub filter, the host controller devnode GKMD registered, the
+    /// driver package GKMD added, the staged files and the install record. A
+    /// controller or package another program installed is left alone. Dispose
+    /// the context's controllers first. Requires elevation.
+    ///
+    /// <para><paramref name="force"/> removes the controller even when devices
+    /// are still attached through it; without it, a non-empty host controller
+    /// is reported as an error. A removal that Windows only finishes at the
+    /// next boot throws <see cref="Internal.Usbip.UsbipRebootRequiredException"/>.</para>
+    ///
+    /// <para>On Linux this throws <see cref="PlatformNotSupportedException"/>:
+    /// <c>vhci_hcd</c> belongs to the running kernel and is shared with every
+    /// other USB/IP user.</para></summary>
+    public static void UninstallUsbipBackend(Action<string>? progress = null, bool force = false)
+    {
+        var result = Internal.Usbip.UsbipDriverInstaller.Uninstall(progress, force);
+        if (result == Internal.Usbip.UsbipInstallResult.RebootRequired)
+            throw new Internal.Usbip.UsbipRebootRequiredException(
+                "The USB/IP transport was removed, but Windows will not finish removing the " +
+                "filter service or its image until the next boot. Reboot to complete the removal.");
+        if (result != Internal.Usbip.UsbipInstallResult.Success)
+            throw new InvalidOperationException("The USB/IP transport removal did not complete.");
     }
 
     /// <summary>Ensure the platform's USB/IP transport is usable. Idempotent.
