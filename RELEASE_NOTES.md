@@ -36,23 +36,27 @@ C APIs to inspect, install, upgrade and uninstall the transport.
   enables the pinned driver and the root-hub filter. An upgrade or uninstall
   refuses while devices are attached, unless `force` is passed.
 - **Smaller Windows build** — the x64 NativeAOT DLL drops from 29,291,520 to
-  4,769,280 bytes and the x64 zip from 26,806,626 to 2,207,954 bytes.
+  4,770,304 bytes and the x64 zip from 26,806,626 to 2,208,634 bytes.
+- **Leftover controllers recovered** — a machine with several driverless
+  `ROOT\USB` usbip-win2 devnodes (interrupted installs or an old vendor node)
+  now keeps one and removes the rest before installing, instead of refusing to
+  install a driver on several at once.
 
 ### Artifacts
 
 | File | Size | Notes |
 | --- | --- | --- |
-| `GKMD-v4.12.0-windows-x64.zip` | 2,207,954 bytes | Windows x64: `GKMD.dll` (4,769,280 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-windows-arm64.zip` | 2,107,016 bytes | Windows ARM64: `GKMD.dll` (4,883,456 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-linux-x64.zip` | 1,709,313 bytes | Linux x64: `libGKMD.so` (3,440,336 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-linux-arm64.zip` | 1,635,495 bytes | Linux ARM64: `libGKMD.so` (3,571,344 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-windows-x64.zip` | 2,208,634 bytes | Windows x64: `GKMD.dll` (4,770,304 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-windows-arm64.zip` | 2,107,540 bytes | Windows ARM64: `GKMD.dll` (4,884,992 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-linux-x64.zip` | 1,709,311 bytes | Linux x64: `libGKMD.so` (3,440,336 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-linux-arm64.zip` | 1,635,498 bytes | Linux ARM64: `libGKMD.so` (3,571,344 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
 
 SHA-256:
 
-- `GKMD-v4.12.0-windows-x64.zip`: `F96EC20C255E7FA549AD0846300C0996621D62BE7483727617291F1EE2314222`
-- `GKMD-v4.12.0-windows-arm64.zip`: `5FD6DC5473032A307BDBC2DB4F900F4CC333C82A70BF49C03FD52DA862219828`
-- `GKMD-v4.12.0-linux-x64.zip`: `8CF4FEF122C32AC7FF023896BF7FA293D5AB5E147E320835277A68756D582CB6`
-- `GKMD-v4.12.0-linux-arm64.zip`: `5778C81CDF8D648D4F41108B15D3CDEB96D35B31FF02AD1A9ED659C83F51079E`
+- `GKMD-v4.12.0-windows-x64.zip`: `1A19F981026759CF2BEFADDA3C9C1C9A8ECF51997BFCD8FFA859572216FC9EFE`
+- `GKMD-v4.12.0-windows-arm64.zip`: `0EC9F8537F325EE62B8584EF171DAB7FFEF39ECABB04BED68A0FCB974A214246`
+- `GKMD-v4.12.0-linux-x64.zip`: `A2AC08E5E0680A30A7860073148CA950E0AED06E7D6384DD8291CD774CF46AB0`
+- `GKMD-v4.12.0-linux-arm64.zip`: `66BF4E05DC848388A71BDC820102365D2F5CD623C57182C92E3BDB491BCFAF90`
 
 ### Build / verify
 
@@ -106,23 +110,26 @@ root-hub filter；同时提供托管 API 与 C ABI，用于查询、安装、升
   可选的，只用于启用 pinned 驱动和 root-hub filter。还有设备 attach 时，升级或
   卸载会拒绝执行，除非传 `force`。
 - **Windows 产物显著变小** —— x64 NativeAOT DLL 从 29,291,520 字节降到
-  4,769,280 字节，x64 zip 从 26,806,626 字节降到 2,207,954 字节。
+  4,770,304 字节，x64 zip 从 26,806,626 字节降到 2,208,634 字节。
+- **遗留控制器可自动恢复** —— 机器上存在多个无驱动的 `ROOT\USB`
+  usbip-win2 devnode（中断的安装或旧版厂商节点）时，会保留一个并删除其余
+  节点后再安装驱动，不再直接拒绝。
 
 ### 构建产物
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| `GKMD-v4.12.0-windows-x64.zip` | 2,207,954 字节 | Windows x64：`GKMD.dll`（4,769,280 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-windows-arm64.zip` | 2,107,016 字节 | Windows ARM64：`GKMD.dll`（4,883,456 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-linux-x64.zip` | 1,709,313 字节 | Linux x64：`libGKMD.so`（3,440,336 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
-| `GKMD-v4.12.0-linux-arm64.zip` | 1,635,495 字节 | Linux ARM64：`libGKMD.so`（3,571,344 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-windows-x64.zip` | 2,208,634 字节 | Windows x64：`GKMD.dll`（4,770,304 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-windows-arm64.zip` | 2,107,540 字节 | Windows ARM64：`GKMD.dll`（4,884,992 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-linux-x64.zip` | 1,709,311 字节 | Linux x64：`libGKMD.so`（3,440,336 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.12.0-linux-arm64.zip` | 1,635,498 字节 | Linux ARM64：`libGKMD.so`（3,571,344 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
 
 SHA-256：
 
-- `GKMD-v4.12.0-windows-x64.zip`：`F96EC20C255E7FA549AD0846300C0996621D62BE7483727617291F1EE2314222`
-- `GKMD-v4.12.0-windows-arm64.zip`：`5FD6DC5473032A307BDBC2DB4F900F4CC333C82A70BF49C03FD52DA862219828`
-- `GKMD-v4.12.0-linux-x64.zip`：`8CF4FEF122C32AC7FF023896BF7FA293D5AB5E147E320835277A68756D582CB6`
-- `GKMD-v4.12.0-linux-arm64.zip`：`5778C81CDF8D648D4F41108B15D3CDEB96D35B31FF02AD1A9ED659C83F51079E`
+- `GKMD-v4.12.0-windows-x64.zip`：`1A19F981026759CF2BEFADDA3C9C1C9A8ECF51997BFCD8FFA859572216FC9EFE`
+- `GKMD-v4.12.0-windows-arm64.zip`：`0EC9F8537F325EE62B8584EF171DAB7FFEF39ECABB04BED68A0FCB974A214246`
+- `GKMD-v4.12.0-linux-x64.zip`：`A2AC08E5E0680A30A7860073148CA950E0AED06E7D6384DD8291CD774CF46AB0`
+- `GKMD-v4.12.0-linux-arm64.zip`：`66BF4E05DC848388A71BDC820102365D2F5CD623C57182C92E3BDB491BCFAF90`
 
 ### 构建 / 验证
 
