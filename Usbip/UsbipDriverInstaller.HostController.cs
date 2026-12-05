@@ -322,17 +322,50 @@ internal static partial class UsbipDriverInstaller
                 return reboot;
             }
 
+            // Several present controllers with no driver are leftovers from
+            // interrupted installs (or an old vendor devnode beside a GKMD
+            // one). They hold no devices and have no driver stack, so keep
+            // one and remove the rest: UpdateDriverForPlugAndPlayDevices
+            // installs by hardware ID and must not see a second devnode with
+            // the same id. Prefer a devnode GKMD registered, otherwise the
+            // first one.
+            HostController missing;
             if (present.Count > 1)
-                throw new InvalidOperationException(
-                    $"usbip-win2 host controllers ({string.Join(", ", present.ConvertAll(c => c.InstanceId))}) " +
-                    "are present with no driver. GKMD does not install a driver on several at once; " +
-                    "repair or reinstall usbip-win2, then try again.");
+            {
+                int keep = 0;
+                for (int i = 0; i < present.Count; i++)
+                {
+                    if (present[i].Owned || IsOwnedInstance(present[i].InstanceId))
+                    {
+                        keep = i;
+                        break;
+                    }
+                }
 
-            // Exactly one present controller with no driver: a previous
-            // install was cut short between registration and the driver. Put
-            // the package on it instead of registering another.
-            progress?.Invoke("Finishing the interrupted USB host controller install...");
-            HostController missing = present[0];
+                for (int i = 0; i < present.Count; i++)
+                {
+                    if (i == keep) continue;
+                    progress?.Invoke($"Removing a leftover USB host controller ({present[i].InstanceId})...");
+                    if (!UnregisterHostController(present[i].InstanceId) ||
+                        !WaitForDevNodeGone(present[i].InstanceId, 10_000))
+                        throw new InvalidOperationException(
+                            $"usbip-win2 host controllers ({string.Join(", ", present.ConvertAll(c => c.InstanceId))}) " +
+                            $"are present with no driver, and the leftover {present[i].InstanceId} could not be " +
+                            "removed. Restart Windows and run the install again.");
+                }
+
+                missing = present[keep];
+                progress?.Invoke("Finishing the interrupted USB host controller install...");
+            }
+            else
+            {
+                // Exactly one present controller with no driver: a previous
+                // install was cut short between registration and the driver.
+                // Put the package on it instead of registering another.
+                progress?.Invoke("Finishing the interrupted USB host controller install...");
+                missing = present[0];
+            }
+
             string inf2 = StageUdePackage();
             List<string>? before2 = UdePackageNames();
             var record2 = new UsbipInstallRecord(
