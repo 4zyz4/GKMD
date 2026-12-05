@@ -114,7 +114,7 @@ public unsafe delegate void GkmdOutputCallback(
 
 public static unsafe class GKMDNative
 {
-    private const string Version = "4.9.0";
+    private const string Version = "4.12.0";
 
     [ThreadStatic] private static IntPtr _lastError;
 

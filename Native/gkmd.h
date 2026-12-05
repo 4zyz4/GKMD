@@ -2,7 +2,7 @@
  * GKMD native ABI
  * ===============
  *
- * GKMD 4.9.0 ships as a NativeAOT shared library:
+ * GKMD 4.12.0 ships as a NativeAOT shared library:
  *
  *   Windows : GKMD.dll
  *   Linux   : libGKMD.so
