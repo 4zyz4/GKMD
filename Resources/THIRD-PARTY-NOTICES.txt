@@ -16,9 +16,10 @@ endpoint requires a driver-backed USB device, which no user-mode API can
 create, so GKMD speaks the USB/IP protocol to usbip-win2's virtual host
 controller. Every device behavior remains in GKMD's own user-mode code.
 
-The redistributed binary is the upstream release asset
-USBip-0.9.8.1-x64.exe, unmodified, SHA256:
-38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a
+The redistributed binaries are the usbip2_ude.inf / .sys / .cat files and
+usbip2_filter.sys of the upstream 0.9.8.1 release, unmodified, for x64 and
+ARM64. Their SHA-256 values are recorded in Resources/usbip/UsbipPackage.json
+and checked again when GKMD stages them.
 
 BSD 2-Clause License
 

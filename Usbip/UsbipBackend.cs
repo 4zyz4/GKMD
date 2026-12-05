@@ -38,6 +38,12 @@ internal static class UsbipBackend
         // can take the last port between this count and the attach, so the
         // attach asks again when it fails.
         ThrowIfPortsFull();
+
+        // Best effort, and only in an elevated process: the root-hub filter
+        // is what lets usbaudio read the virtual hub's bus time, so a
+        // shared-mode render does not take the speaker stream in 20 ms
+        // pairs. A non-elevated create leaves the transport as it is.
+        UsbipDriverInstaller.EnsureHubFilter(progress);
 #endif
 
         var server = UsbipServer.GetOrStart();

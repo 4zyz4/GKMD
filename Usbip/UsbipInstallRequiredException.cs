@@ -4,11 +4,11 @@ namespace GKMD.Internal.Usbip;
 
 /// <summary>Raised when the platform's USB/IP transport is absent or unusable
 /// and must be installed or loaded. On Windows that means the bundled
-/// usbip-win2 transport is missing or too old; on Linux, that
+/// usbip-win2 host controller driver is missing or too old; on Linux, that
 /// <c>vhci_hcd</c> is not loaded. Installing is a manual choice: the UI shows
-/// a prompt whose install button runs the bundled installer (Windows) or
-/// <c>modprobe vhci_hcd</c> (Linux), rather than the SDK installing silently
-/// mid-create.</summary>
+/// a prompt whose install button installs the bundled driver package through
+/// PnP (Windows) or runs <c>modprobe vhci_hcd</c> (Linux), rather than the SDK
+/// installing silently mid-create.</summary>
 public sealed class UsbipInstallRequiredException : Exception
 {
     /// <summary>True when a usbip-win2 is already present but at the older

@@ -13,7 +13,7 @@ GKMD 是 **[HIDMaestro](https://github.com/hifihedgehog/HIDMaestro) 的纯 USB/I
 
 | 平台 | 主机控制器 | 准备步骤 |
 | --- | --- | --- |
-| Windows 10 / 11（x64、ARM64） | usbip-win2 0.9.8.1 vHCI | `net10.0-windows` NativeAOT 构建；官方安装器内嵌在 native 库里，按需部署（仅探测策略） |
+| Windows 10 / 11（x64、ARM64） | usbip-win2 0.9.8.1 vHCI | `net10.0-windows` NativeAOT 构建；usbip-win2 的签名主机控制器包（`usbip2_ude` inf/sys/cat）内嵌在 native 库里，按需安装（仅探测策略） |
 | Linux（主线内核 4.x+） | 内核自带 `vhci_hcd` | `net10.0` NativeAOT 构建；`sudo modprobe vhci_hcd`（或调用 `GKContext.InstallUsbipBackend`），attach 需要 root |
 
 Linux **无需 GKMD 自己的驱动，也无需下载安装器**：主线内核自带 USB/IP 两端，
@@ -75,14 +75,14 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 | 控制器创建路径 | 按 `RequiresUsbipBackend` 分支：普通 profile 走 UMDF2 + PnP，复合 persona 走 USB/IP | **无分支，全部走 USB/IP**（`CreateController` / `CreateControllerAt` 均调用 `CreateUsbipController`） |
 | 驱动模型 | 普通 profile 使用 UMDF2 用户模式驱动 `HIDMaestro.dll` + XUSB companion + INF / PnP；复合 persona 使用 usbip-win2 虚拟主机控制器。无内核态驱动。2.1.0 驱动在创建设备前放弃 power policy，因此 10 个 Xbox 360 profile 能在系统睡眠后存活 | 纯 USB/IP：Windows 上为 usbip-win2 虚拟主机控制器 + vHCI，Linux 上为主线内核自带的 `vhci_hcd`，**无 UMDF2 驱动、无 INF、无 PnP 设备节点** |
 | 设备节点 | UMDF2 路径创建 root-enumerated / SWD PnP devnode，写入 friendly name / ControllerIndex；复合路径是 vhci USB 设备 | 无 PnP devnode，设备字符串直接来自 USB 描述符 |
-| 传输安装 | 2.0.1 起直接嵌入未修改的 x64 / ARM64 `usbip2_ude.inf` / `.sys` / `.cat`，由 SDK 自己注册 host controller devnode（`InstallHostController`）；不运行 usbip-win2 安装器，不安装其 root-hub filter，并记录安装内容 | `UsbipDriverInstaller` 按构建架构嵌入官方（Inno）安装器——x64 构建带 `USBip-0.9.8.1-x64.exe`，ARM64 构建带 `USBip-0.9.8.1-arm64.exe`——并在 OS 架构匹配时运行 |
-| usbip-win2 版本 | 0.9.8.1，x64 + ARM64 载荷 | 0.9.8.1 安装器载荷，每个构建一份（x64 / ARM64）；`VhciClient` 支持 **0.9.8.1 / 0.9.8.0 / 0.9.7.x** 三套请求布局，并探测已安装驱动实际支持的布局 |
+| 传输安装 | 2.0.1 起直接嵌入未修改的 x64 / ARM64 `usbip2_ude.inf` / `.sys` / `.cat`，由 SDK 自己注册 host controller devnode（`InstallHostController`）；不运行 usbip-win2 安装器，不安装其 root-hub filter，并记录安装内容 | `UsbipDriverInstaller` 在 `Resources/usbip/` 下按构建架构嵌入同样的签名 `usbip2_ude` inf/sys/cat 与 `usbip2_filter.sys`，用 SetupDi 注册 `ROOT\USBIP_WIN2\UDE`，再通过 `UpdateDriverForPlugAndPlayDevices` 安装。不运行 usbip-win2 安装器；filter 作为 `GKMDUsbipFilter` 只挂到 GKMD 自己的 root hub，不碰其它 USB hub。暂无安装记录或卸载器 |
+| usbip-win2 版本 | 0.9.8.1，x64 + ARM64 载荷 | 0.9.8.1 主机控制器包，每个构建一份（x64 / ARM64）；`VhciClient` 支持 **0.9.8.1 / 0.9.8.0 / 0.9.7.x** 三套请求布局，并探测已安装驱动实际支持的布局 |
 | USB/IP 接收模式 | 始终走 IRP 接收路径（`wsk_events` 保持 false），无可选模式 | 0.9.8.x 上新增 `UsbipReceiveMode.LowLatency`（默认）/ `ZeroCopy`；0.9.7.x 始终走 MDL 路径 |
 | 安装策略 | 首次创建复合 persona 时静默安装内嵌传输；`InstallDriver()` 对 UMDF2 做同样的事 | 仅**探测**，缺失/过旧时抛 `UsbipInstallRequiredException` / `UsbipRebootRequiredException`，由宿主 App 显式安装 |
 | 音频引擎 | 复合 persona 通过 USB/IP 承载 USB Audio，SDK 自动安装传输 | `UsbAudioEngine?`，仅当 profile 声明了 USB Audio 流接口时才创建 |
 | 控制器索引 / 身份释放 | lease + reservation 系统、identity key、多程序并存（无 key 的 1.12.0 程序落在 transport index 64 以上） | 先拆 USB/IP 设备再释放索引（避免快速切换时端口复用竞争） |
 | 卸载 | `HMUninstall` / `HIDMaestroUninstall.exe` 移除控制器、驱动包、证书、注册表与文件；2.1.0 还可移除 usbip-win2 及其 root-hub filter，并且只在设备已离开设备树后才删除其记录 | 无卸载 API / 工具；由宿主 App 自行清理（`UsbipBackend.DetachAllOwned`） |
-| 架构 | 单个 AnyCPU DLL 内含 x64 与 ARM64 的驱动和传输载荷 | 四个 NativeAOT 构建：Windows x64 / ARM64（各自只内嵌自己那份 usbip-win2 安装器）与 Linux x64 / ARM64（无安装器载荷） |
+| 架构 | 单个 AnyCPU DLL 内含 x64 与 ARM64 的驱动和传输载荷 | 四个 NativeAOT 构建：Windows x64 / ARM64（各自只内嵌自己那份 usbip-win2 主机控制器包）与 Linux x64 / ARM64（无驱动载荷） |
 | 诊断日志 | `DeviceOrchestrator.LogDiag` | 改为 `Debug.WriteLine` |
 
 ### 2. Profile 与设备行为
@@ -107,8 +107,9 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 | --- | --- | --- |
 | USB/IP 上的 GIP | `Usbip/GipProtocol.cs`、`Usbip/GipResponder.cs`、`Usbip/GipLog.cs` | Xbox One（`045E:02EA`）与 Xbox Series X\|S（`045E:0B12`）作为厂商类 USB 设备响应完整 GIP 握手（HELLO / announce / identify / status）、14 字节 `gip_gamepad_pkt_input`、guide 虚拟键，以及主机命令（power / LED / rumble / identify）。Xbox One 以真实手柄的 214 字节 gamepad 元数据为基础，把 PC security opt-out 追加为第 4 个 interface（保留 `INavigationController`），形成 230 字节 blob；此前的 182 字节示例元数据会让 `xboxgip` 在创建设备时 bugcheck |
 | 可选的 USB/IP 接收模式（Windows） | `Usbip/VhciClient.cs`、`Usbip/UsbipBackend.cs` | 0.9.8.x 上支持 `UsbipReceiveMode.LowLatency`（默认，`wsk_events`）/ `ZeroCopy`（MDL） |
+| USB root-hub filter（Windows） | `Usbip/UsbipDriverInstaller.HubFilter.cs`、`Resources/usbip/` | 把 `usbip2_filter.sys` 作为 `GKMDUsbipFilter` 只挂到 GKMD 自己的 root hub。它替 `usbaudio.sys` 回答 `QueryBusTime`（共享模式扬声器流保持 10 ms 周期），并把 select-configuration / select-interface / pipe-reset 转给 host controller。只有 hub 为空时才重启它，并持有与 `VhciClient.Attach` 共享的跨进程门 |
 | 仅探测的安装策略 | `Usbip/UsbipInstallRequiredException.cs`、`Usbip/UsbipRebootRequiredException.cs` | 库不会在宿主意料之外安装驱动；宿主 UI 可将「需安装 / 需重启」转成提示 |
-| Windows on Arm | `Usbip/UsbipDriverInstaller.cs`、`Resources/USBip-0.9.8.1-arm64.exe` | 独立的 ARM64 NativeAOT 构建携带 ARM64 安装器，并导出同一套 C ABI。载荷仍按 **OS** 架构选择：在模拟层运行的 x64 宿主进程也会装 ARM64 驱动（ARM64 Windows 只能加载 ARM64 内核驱动）；若构建带的载荷与机器不匹配，会直接报错，而不是运行一个注定失败的安装器 |
+| Windows on Arm | `Usbip/UsbipDriverInstaller.cs`、`Resources/usbip/arm64/` | 独立的 ARM64 NativeAOT 构建携带 ARM64 `usbip2_ude` 包与 `usbip2_filter.sys`，并导出同一套 C ABI。载荷仍按 **OS** 架构选择：在模拟层运行的 x64 宿主进程也会装 ARM64 驱动（ARM64 Windows 只能加载 ARM64 内核驱动）；若构建带的载荷与机器不匹配，会直接报错，而不是安装一个注定失败的驱动 |
 | Linux（内核 `vhci_hcd`） | `Usbip/VhciClient.Linux.cs`、`Usbip/TcpConnectionOwner.Linux.cs`、`Usbip/UsbipDriverInstaller.Linux.cs` | 同一套引擎，无需额外内核驱动：`OP_REQ_IMPORT` 握手在托管代码中完成，socket 通过 sysfs `attach` 交给主线 `vhci_hcd`。`modprobe vhci_hcd` 取代安装器，`/proc/net/tcp` 准入取代 System PID 规则，detach 会等待内核的异步断开 |
 | 代码定义的 profile 注册表 | `StaticProfileRegistry.cs` | 内建 persona 就是普通 C# 代码，不依赖 JSON 或反射 |
 | 代码侧 Sony 处理器 | `Usbip/SonyTestCommandHandler.cs`、`Usbip/UsbipEmulatedDevice.cs` | DualSense 测试指令（torch/telemetry、Type2 tracability、BT MAC/patch、电池电压）与 DualShock 4 `0x20` / `0x81` feature report（`0x03030301` challenge response） |
@@ -123,12 +124,12 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 - **1.6.0 – 1.7.3**：虚拟 VR 控制器与 OpenVR 驱动、Valve persona（Steam Controller、Steam Deck）、Steam Controller 2 raw report、Xbox 360 家族的 WGI gamepad 呈现、legacy `GetControllerState`、原生二进制版本标记。
 - **1.8.0 – 1.12.0**：身份 / 音频 / DualShock 4 修复（其中与 USB/IP 相关的**已同步**，见下文）、带 motion 的 Switch 2 Pro（1.11.0）、103 个键盘/鼠标 profile 与键盘鼠标 API（1.12.0），以及其它 catalog 与 persona 工作。
 - **2.0.0**：devices-as-data 的 report 字段、feature 应答、协议与 report 程序；`ProgramForm` 编译器 / 解释器；`deviceModelFrom` 模型；带 JSON 路径的严格 profile 校验；`HMPort`；identity key 与 lease；`HMBuildInfo`；NativeAOT 支持；ARM64 驱动/传输载荷；Wii U GameCube 适配器；PS Move 与 DualShock 3 的数据化形态；337 个 profile 目录。
-- **2.0.1 – 2.0.3**：不运行 usbip-win2 安装器而直接安装其 host controller 文件、`HMUninstall` / `HIDMaestroUninstall.exe`、移除 usbip-win2 host controller 与 root-hub filter，以及 Valve persona 修正。
+- **2.0.1 – 2.0.3**：不运行 usbip-win2 安装器而直接安装其 host controller 文件这一点，**已在 GKMD 需要的窄范围内同步**（签名 `usbip2_ude` 包 + SetupDi 注册，见第 3 节）；`HMUninstall` / `HIDMaestroUninstall.exe`、移除 usbip-win2 host controller 与 root-hub filter，以及 Valve persona 修正未同步。
 - **2.1.0**：新驱动构建（放弃 power policy，使 Xbox 360 家族在睡眠后存活）、所有驱动宿主进程使用 `UmdfHostPriority = PriorityHigh`、设备时钟使用最高优先级、先询问设备再删除且在拒绝时后台重试的移除/清理规则、更长的 `hmswd.exe` 与 `pnputil` 等待、Xbox 360 companion 按 xusb22 规则完成所有读者的等待、profile 对象改为快照返回，以及 VR submit / haptic slot 加锁。适用于纯 USB/IP 引擎的零分配 USB/IP 与 submit 路径**已同步**（第 7 节）；依赖驱动帧缓存或每连接 URB 归属的 2.1.0 时序修复未同步。
 
-2.0.0 的 **USB/IP 运行时**修复**已同步**（仅接受 host controller 导入、握手超时与并发上限、死服务清扫、按 location 拆除、释放与音频事件加固；见第 7 节同步清单），2.0.x 与 2.1.0 的零分配帧、输出、control 与 submit 路径也已移植。GKMD 未采用的是 2.0 数据模型、identity / lease 系统、2.0.1–2.1.0 的安装/卸载与移除工作，以及其余 2.1.0 驱动侧与 USB/IP 时序修复。
+2.0.0 的 **USB/IP 运行时**修复**已同步**（仅接受 host controller 导入、握手超时与并发上限、死服务清扫、按 location 拆除、释放与音频事件加固；见第 7 节同步清单），2.0.x 与 2.1.0 的零分配帧、输出、control 与 submit 路径也已移植。GKMD 未采用的是 2.0 数据模型、identity / lease 系统、2.0.1–2.1.0 的卸载/移除与 root-hub filter 工作，以及其余 2.1.0 驱动侧与 USB/IP 时序修复。
 
-GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的静态注册表和 1.x 派生的控制器 API。
+GKMD 仍然保留仅探测策略、从内嵌签名包直接安装 host controller 的路径（不运行厂商安装器）、代码定义的静态注册表和 1.x 派生的控制器 API。
 
 ### 5. 构建 / 工程差异
 
@@ -139,15 +140,15 @@ GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的
 | Platform | AnyCPU | x64 与 ARM64，每个 RID 一个 NativeAOT 构建 |
 | 命名空间 | `HIDMaestro` / `.Internal` / `.Internal.Usbip` | `GKMD` / `.Internal` / `.Internal.Usbip` |
 | 目录结构 | `sdk/HIDMaestro.Core/` + `Internal/` + `Internal/Usbip/` + `ProgramForm/` + `Internal/Uninstall/` | 扁平化到根目录 + `Usbip/` 子目录 |
-| 驱动资源 | 嵌入 UMDF2 驱动 + XUSB companion + SWD helper + INF + 签名/编目工具 + OpenVR 驱动 + `usbip2_ude` 文件，x64 与 ARM64 各一套 | **不嵌入任何内核 / UMDF2 驱动及签名/编目工具**；每个构建只嵌入 `Resources/USBip-0.9.8.1-x64.exe` 或 `Resources/USBip-0.9.8.1-arm64.exe` 中的一份，外加 `THIRD-PARTY-NOTICES.txt` |
-| usbip-win2 获取 | 构建时由 `prepare_usbip.ps1` 解包固定版本的 0.9.8.1 安装器，生成各架构 host controller 文件 | 直接嵌入 0.9.8.1，无下载目标；运行时校验 SHA-256 |
+| 驱动资源 | 嵌入 UMDF2 驱动 + XUSB companion + SWD helper + INF + 签名/编目工具 + OpenVR 驱动 + `usbip2_ude` 文件，x64 与 ARM64 各一套 | **不嵌入 UMDF2 驱动及签名/编目工具**；每个构建嵌入 `Resources/usbip/` 下对应架构的签名 `usbip2_ude` inf/sys/cat 与 `usbip2_filter.sys`，外加 `THIRD-PARTY-NOTICES.txt` |
+| usbip-win2 获取 | 构建时由 `prepare_usbip.ps1` 解包固定版本的 0.9.8.1 安装器，生成各架构 host controller 文件 | 解包后的 0.9.8.1 文件直接提交在 `Resources/usbip/`；哈希记录在 `UsbipPackage.json`，运行时再次校验。无下载目标 |
 | Profile 来源 | `profiles/` 下 348 个 JSON 文件；2.1.0 目录暴露 337 个内建 profile，以 source-generated JSON 编译进程序集 | 无 JSON 资源，由 `StaticProfileRegistry.cs` 代码构造 |
 | 资源逻辑名 | `HIDMaestro.*` | `GKMD.Resources.*` |
 | 运行时标识 | `Global\HIDMaestro*`、`HIDMAESTRO_TIMEOUT_SCALE`、`HKLM\SOFTWARE\HIDMaestro*` | `Global\GKMD*`、`GKMD_TIMEOUT_SCALE`、`HKLM\SOFTWARE\GKMD*` |
 | 双阶段构建 | 需要（先为 x64/ARM64 构建 UMDF2 驱动、companion、SWD helper 与 OpenVR 驱动，再构建 SDK） | 不需要，资源为固定文件 |
 | 版本 | `2.1.0` | `4.11.0.0`（跟随 GKME） |
 | AOT / trimming | `IsAotCompatible=true`；source-generated JSON、`LibraryImport`，AOT 分析器把警告当构建失败；可直接 NativeAOT 发布 | `PublishAot=true`；每个发布产物都是 native，并通过 `gkmd_*` C ABI 导出；`GKLayoutLoader.cs` 中基于反射的 `System.Text.Json` 局部抑制 |
-| ARM64 | 单个 DLL 内含 x64 与 ARM64 驱动/传输载荷 | 四个 NativeAOT 构建；Windows ARM64 构建只内嵌 ARM64 安装器，载荷按 OS 架构选择 |
+| ARM64 | 单个 DLL 内含 x64 与 ARM64 驱动/传输载荷 | 四个 NativeAOT 构建；Windows ARM64 构建只内嵌 ARM64 主机控制器包，载荷按 OS 架构选择 |
 | 宿主集成 | 通用 SDK | GKME 把源码编译进自己的 AOT 镜像；zip 的使用者通过 `gkmd_*` C ABI 调用 |
 
 ### 6. 未从 1.5.1 基线继承的组件（附录）
@@ -190,7 +191,9 @@ GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的
 | `UsbConfigurationSpec.cs` | 新增 `InputReportSize`、`VendorRequests`（含 `VendorControlRequest` 类型）、`Gip`、`ResolutionMultiplier`；注释改为 USB/IP persona 描述符集 |
 | `UsbDescriptorSet.cs` | `ReportDescriptor` 可空、新增 `HasHidInterface` / `InputEndpoint`；解析厂商 0x21 class descriptor；HID 接口改为可选；新增 `GetClassDescriptor`；iSerial 返回真实序列号；按控制器索引变化已捕获的 serial，并为无 serial 的 profile 提供稳定的合成 serial（上游 1.8.0 身份修复） |
 | `UsbipBackend.cs` | `Attach` 传 `UsbipReceiveMode.LowLatency`；死服务清扫只拆除没有监听者的 import、只取消死 location 的 attempts；attach 失败会清理抢先进入的 import；`UsbipBackendHandle.Dispose` 按 location 拆除、等待其离开列表（含一次重试）并取消其 attempts |
-| `UsbipDriverInstaller.cs` | 固定 **0.9.8.1** 并校验该 release 的 SHA-256；`EnsureInstalled` 校验 ABI 并抛「需安装/需重启」异常；新增 `Install(interactive)`、Inno 退出码解析（0/3010）、`NeedsRebootThisBoot` 标记、`WaitForCurrentAbi`、`IsCurrentAbi`；调用 `VhciClient.IsCurrentAbi()`，使 0.9.8.1 / 0.9.8.0 / 0.9.7.x 都能被识别；`StampOwnerHardwareId` 枚举 `ROOT\USB\0000..000F` 并逐个打标 |
+| `UsbipDriverInstaller.cs` | 固定 **0.9.8.1** 并校验暂存包的逐文件 SHA-256；`EnsureInstalled` 改为纯探测，抛「需安装 / 需修复 / 需重启」异常；`Install` 注册 host controller devnode 并通过 PnP 安装内嵌包（不运行厂商安装器）；保留 `NeedsRebootThisBoot`、`WaitForCurrentAbi`、`IsCurrentAbi`；调用 `VhciClient.IsCurrentAbi()`，使 0.9.8.1 / 0.9.8.0 / 0.9.7.x 都能被识别；`StampOwnerHardwareId` 枚举 `ROOT\USB\0000..000F` 并逐个打标 |
+| `Usbip/UsbipDriverInstaller.HostController.cs` | 新增：把签名 `usbip2_ude` inf/sys/cat 暂存到仅管理员可写的 `%ProgramData%\GKMD\usbip\<version>-<arch>`，逐个校验哈希；枚举现有 `ROOT\USB` 控制器；用 SetupDi 注册 `ROOT\USBIP_WIN2\UDE`；用 `UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE)` 安装；并补完被中断的安装。`Global\GKMD-USBIP-INSTALL` 互斥锁在全机范围串行化该过程 |
+| `Usbip/UsbipDriverInstaller.HubFilter.cs` | 新增：把 `usbip2_filter.sys` 写到 `%SystemRoot%\System32\drivers\GKMDUsbipFilter_<hash8>.sys`，创建按需启动的内核服务 `GKMDUsbipFilter`，只写进 GKMD 自己 root hub 的 `UpperFilters`，并仅在 hub 为空时重启它；`Global\GKMD-USBIP-HUBRESTART` 门与 `VhciClient.Attach` 共享；加载失败的 filter 会从列表中移除并记录，当前 pin 不再重试 |
 | `VhciClient.cs` | 支持**三套 vHCI 布局**并探测已安装驱动的那一套：0.9.8.1（`plugin_hardware` 1124、stop 1108、行 1132，`port` 后新增 `location_hash`）、0.9.8.0（1120 / 1104 / 1128）、0.9.7.x（1100 / 1104 / 1108，无 `wsk_events`）；`Attach` 新增 `UsbipReceiveMode` 参数；`Detach` 将 ≤0 归一化为 `PORT_ALL(-1)`；新增 `WaitForPortDetached`、`DetachLocation`、`FindLocation`、`SamePort`、`WaitForLocationDetached`、批量 `StopAttachAttempts`、`IsCurrentAbi`、`InstalledLayout`、`UsbipReceiveMode` |
 | `UsbipServer.cs` | `Unregister` 增加身份校验（防止旧设备误删新设备）；新增仅接受 host controller 的导入、握手超时与并发上限、GKMD 独立端口段与 OS 分配回退、未知 bus id 的 re-attach 取消、应答失败时的 claim 清理，以及设备 Dispose 后结束 import |
 | `Usbip/TcpConnectionOwner.cs` | 新增：通过 `GetExtendedTcpTable` 把已接受的 loopback 连接映射到所属 PID，只有内核 WSK 连接（System，PID 4）可以导入 |
@@ -243,23 +246,23 @@ GKMD 仍然保留官方 usbip-win2 安装器、仅探测策略、代码定义的
 - **无 Report ID 的输出报文**：描述符没有 `0x85` 项的设备在 interrupt OUT 与 `SET_REPORT` 上发布 report ID 0 和完整数据，不再把第一个数据字节误当成 report ID；键盘、鼠标与原始 Xbox 360 输出因此与 UMDF2 驱动的 ring 内容一致。
 - **精确触控板 / 触屏 / 笔**：新增 `precision-touchpad`、`touchscreen`、`pen` 三个内建 persona；`HidDescriptorBuilder` 可生成三种 digitizer 描述符及 Windows 启动时读取/写入的 feature 应答（含 257 字节触控板认证报告）。`GKController.SubmitTouch` / `SubmitPen` 按描述符打包 contacts 与笔状态，`TouchDeviceMode` 暴露 Windows 写入的 Device Mode。
 - **1024 字节输入通道**：GKMD 没有 UMDF2 驱动，不需要上游单独的 wide-frames section；输入 section 的扩展通道从 80 字节扩到 1024 字节，完整承载 10 指触屏的 104 字节报文与 257 字节 feature 应答。多帧 touch 提交通过进程内 input-read 事件逐帧交付，避免后一帧覆盖前一帧。
+- **GKMD 自有 root hub 上的过滤器**：`usbip2_filter.sys` 嵌入程序集，并以 `GKMDUsbipFilter` 服务只写入 GKMD 自己 host controller 的 root hub `UpperFilters`。它替 `usbaudio.sys` 回答 `QueryBusTime`，共享模式播放不再把扬声器流按 20 ms 成对提交；同时把 select-configuration / select-interface / pipe-reset 转给 host controller。只有 hub 上没有设备时才为加载 filter 重启它，并持有与 `VhciClient.Attach` 相同的跨进程门。厂商的扩展 INF（会给所有 USB 3 root hub 加 filter）从不安装。
 
 另有一项 GKMD 自身的调整：server 监听自己的 `37286..37301`，避开 HIDMaestro 的 `18509..18524` / `28509..28524` 与 FlexInput 的 `18008`，两者可并存而不会互相接管对方的 import。该段用完后回退到 OS 分配的 loopback 端口。
 
-以下改动不适用或不属于 GKMD 的纯 USB/IP 运行时，因此未同步：owner record 与 transport index lease（身份/多程序系统）、直接安装 usbip-win2 host controller 与 `HMUninstall`（GKMD 保留官方安装器与仅探测策略）、2.0 数据模型，以及 2.1.0 的驱动侧工作（power policy、宿主与时钟优先级、移除重试、helper / `pnputil` 等待、xusb22 读者规则）。依赖驱动帧缓存或每连接 URB 归属的 2.1.0 USB/IP 时序修复同样未移植：手柄输入泵仍保留短队列并取最旧的一帧，而不是替换未被读取的那一帧；旧连接在释放设备之后才清空已挂起的读，新 import 可能在该窗口内 claim；unlink 仍只是移除已挂起的读并返回 `-ECONNRESET`，而不是丢弃已被取走的读的应答并在其后返回 0；audio URB 不携带其连接；attach 布局探测与 TCP 表大小未缓存。上游的 ARM64 **驱动**载荷同样未同步，但 GKMD 在同一个程序集的独立 ARM64 构建中内嵌上游 ARM64 **安装器**，因此已支持 Windows on Arm。
+以下改动不适用或不属于 GKMD 的纯 USB/IP 运行时，因此未同步：owner record 与 transport index lease（身份/多程序系统）、`HMUninstall` / 移除系统与安装记录（GKMD 已自行直接安装 host controller，但仍保留仅探测策略且没有卸载 API）、2.0 数据模型，以及 2.1.0 的驱动侧工作（power policy、宿主与时钟优先级、移除重试、helper / `pnputil` 等待、xusb22 读者规则）。依赖驱动帧缓存或每连接 URB 归属的 2.1.0 USB/IP 时序修复同样未移植：手柄输入泵仍保留短队列并取最旧的一帧，而不是替换未被读取的那一帧；旧连接在释放设备之后才清空已挂起的读，新 import 可能在该窗口内 claim；unlink 仍只是移除已挂起的读并返回 `-ECONNRESET`，而不是丢弃已被取走的读的应答并在其后返回 0；audio URB 不携带其连接；attach 布局探测与 TCP 表大小未缓存。上游的 ARM64 **驱动**载荷同样未同步，但 GKMD 在同一个程序集的独立 ARM64 构建中内嵌上游 ARM64 **主机控制器包**，因此已支持 Windows on Arm。
 
 2.2.0–2.4.1 中下列 USB/IP 层工作同样未进入 GKMD，因为它们依赖 2.0 数据模型、UMDF2 驱动或 GKMD 未内建的 profile：
 
 - **XUSB / GIP 设备函数**：上游把 `xusbCompanion` 与 `xinputhid` profile 作为模型数据（`usbFunction` / `gipFunction`）在 USB/IP 上呈现；GKMD 的 Xbox 360 / One / Series persona 已有自己的描述符与 GIP responder，且没有对应的 JSON 模型。
 - **USB 记录账本与 node stamp**：`UsbRecords`、`UsbNodeStamp`、`UsbPresentation`、`UsbipRemoval` 服务于 2.0 的 owner record、`xinputhid` 命名与卸载；GKMD 没有卸载 API 和设备记录。
-- **usbip-win2 根集线器过滤器**：2.4.0 在自有 host controller 的根集线器上运行 usbip-win2 filter，并让 attach 等它重启；GKMD 使用官方安装器，不注册该 filter。
 - **PID 块**：`UsbipEmulatedDevice.Pid` 为带 PID usage page 的 profile 提供 FFB feature 块；GKMD 的静态 profile 没有 PID 设备。
 - **创建设备后的 HID collection 等待与首次安装等待**：它们依赖 `DeviceOrchestrator` 的 PnP 观察；GKMD 在 attach 返回后即交回控制器。
 
 #### 1.12.0 之后未同步的上游工作（1.12.0 → 2.1.0）
 
-- **2.0.0** 把设备层换成 JSON 数据 + 编译程序，新增带 JSON 路径的严格 profile 校验、`HMPort`、identity key / lease、NativeAOT、ARM64 载荷（GKMD 现已自行内嵌上游安装器，并按架构分别构建）、Wii U GameCube 适配器与 337 个 profile。这些是架构性改动，无法直接移植进 GKMD 的静态 C# 注册表；其中 USB/IP 运行时的修复已列在上方并已同步。
-- **2.0.1 – 2.0.3** 直接安装 usbip-win2 host controller 文件，新增 `HMUninstall` 与 usbip-win2 host controller / root-hub filter 移除，并修正 Valve persona。GKMD 有意保留官方 usbip-win2 安装器与仅探测的安装策略，也没有 Valve persona 需要修正。
+- **2.0.0** 把设备层换成 JSON 数据 + 编译程序，新增带 JSON 路径的严格 profile 校验、`HMPort`、identity key / lease、NativeAOT、ARM64 载荷（GKMD 现已自行内嵌上游主机控制器包，并按架构分别构建）、Wii U GameCube 适配器与 337 个 profile。这些是架构性改动，无法直接移植进 GKMD 的静态 C# 注册表；其中 USB/IP 运行时的修复已列在上方并已同步。
+- **2.0.1 – 2.0.3** 直接安装 usbip-win2 host controller 文件（GKMD 已同步这一窄范围能力），新增 `HMUninstall` 与 usbip-win2 host controller / root-hub filter 移除（未同步），并修正 Valve persona。GKMD 有意保留仅探测的安装策略，没有卸载器，也没有 Valve persona 需要修正。
 - **2.1.0** 重做驱动与 Xbox 360 companion 的帧投递，让 Xbox 360 驱动放弃 power policy 以在睡眠后存活，提高驱动宿主与时钟的优先级，加固移除 / 清理，并削减 SDK 与 USB/IP 传输中每帧的工作量。GKMD 没有 UMDF2 驱动、companion 与设备记录，因此这些部分无法移植；适用的 USB/IP 与 submit 路径已同步，未同步的部分列在上方。
 - 1.6.0 – 1.12.0 之间的 VR、Valve persona、Switch 2 Pro、键盘/鼠标 profile、PS Move、DualShock 3 压力等属于新 persona 或新 API，而非可移植修复；见第 4 节。
 
@@ -285,14 +288,18 @@ GKMD/
 │   ├── TcpConnectionOwner.Linux.cs # 基于 /proc/net/tcp 的 uid 准入
 │   ├── UsbipEmulatedDevice.cs  # 设备端行为（HID / GIP / Switch / vendor）
 │   ├── UsbDescriptorSet.cs / UsbConfigurationSpec.cs
-│   ├── UsbipDriverInstaller.cs # 部署/升级 usbip-win2（Windows）
+│   ├── UsbipDriverInstaller.cs # 探测 + 安装 usbip-win2 传输（Windows）
+│   ├── UsbipDriverInstaller.HostController.cs # 暂存、注册并 PnP 安装 usbip2_ude（Windows）
+│   ├── UsbipDriverInstaller.HubFilter.cs # GKMDUsbipFilter 只挂 GKMD 自己的 root hub（Windows）
 │   ├── UsbipDriverInstaller.Linux.cs # modprobe vhci_hcd（Linux）
 │   ├── UsbipInstallRequiredException.cs / UsbipRebootRequiredException.cs
 │   ├── GipProtocol.cs / GipResponder.cs / GipLog.cs
 │   └── SonyTestCommandHandler.cs
 └── Resources/
-    ├── USBip-0.9.8.1-x64.exe    # 上游 Inno 安装器，由 x64 构建嵌入
-    ├── USBip-0.9.8.1-arm64.exe  # 上游 Inno 安装器，由 ARM64 构建嵌入
+    ├── usbip/                    # usbip-win2 0.9.8.1 签名传输包
+    │   ├── UsbipPackage.json     # 来源与逐文件 SHA-256
+    │   ├── x64/                  # usbip2_ude.inf / .sys / .cat 与 usbip2_filter.sys，由 x64 构建嵌入
+    │   └── arm64/                # Windows on Arm 的同名文件
     └── THIRD-PARTY-NOTICES.txt
 ```
 
@@ -339,7 +346,7 @@ dotnet build -c Release -f net10.0 -t:PackageRelease -r linux-arm64
 - 在 x64 Linux 上构建 Linux ARM64 需要 `aarch64-linux-gnu-objcopy`
   （binutils 交叉包），并传 `-p:ObjCopyName=aarch64-linux-gnu-objcopy`。
 
-Windows x64 构建内嵌 x64 的 usbip-win2 安装器，ARM64 构建内嵌 ARM64 安装器；
+Windows x64 构建内嵌 x64 的 usbip2_ude 包，ARM64 构建内嵌 ARM64 包；
 RID 会选择 `UsbipPayloadArch`，若宿主在自己的工程文件里设置 RID，可用
 `-p:UsbipPayloadArch=arm64` 显式转发。取值只允许 `x64` / `arm64`，否则构建报错。
 
@@ -360,8 +367,8 @@ GKME 集成：因为发布的是 native 库，GKME 把 GKMD 源码编译进自�
 ```xml
 <Compile Include="..\GKMD\**\*.cs"
          Exclude="..\GKMD\bin\**;..\GKMD\obj\**;..\GKMD\tools\**;..\GKMD\Native\**;..\GKMD\AssemblyInfo.cs" />
-<EmbeddedResource Include="..\GKMD\Resources\USBip-0.9.8.1-$(UsbipPayloadArch).exe">
-  <LogicalName>GKMD.Resources.USBip-0.9.8.1-$(UsbipPayloadArch).exe</LogicalName>
+<EmbeddedResource Include="..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.inf;..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.sys;..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.cat">
+  <LogicalName>GKMD.Usbip.$(UsbipPayloadArch).%(Filename)%(Extension)</LogicalName>
 </EmbeddedResource>
 ```
 
@@ -383,9 +390,9 @@ SDK 因此生成共享库（`NativeLib=Shared`），并导出所有 `[UnmanagedC
 缓冲区（传 `NULL` / `0` 查询所需长度）。输出回调在控制器的读取线程上运行，
 必须保持简短。
 
-内嵌的 usbip-win2 载荷在 NativeAOT 发布后依然存在：x64 的 `GKMD.dll` 仍可通过
-`Assembly.GetManifestResourceStream` 读回完整安装器，ARM64 构建携带 ARM64
-载荷。唯一基于反射的 JSON 路径（`GKLayoutLoader.cs`，`System.Text.Json` 的
+内嵌的 usbip-win2 包在 NativeAOT 发布后依然存在：x64 的 `GKMD.dll` 仍可通过
+`Assembly.GetManifestResourceStream` 读回 `usbip2_ude.inf/.sys/.cat`，ARM64 构建
+携带 ARM64 文件。唯一基于反射的 JSON 路径（`GKLayoutLoader.cs`，`System.Text.Json` 的
 layout 读写）在代码里用 `#pragma warning disable IL2026, IL3050` 就地标注；
 运行时会序列化 layout 的宿主必须保留 `GKLayout*` 类型（如
 `JsonSerializerContext` 或 trimmer 根描述符）。内建 profile 目录不依赖反射。
@@ -400,8 +407,8 @@ layout 读写）在代码里用 `#pragma warning disable IL2026, IL3050` 就地�
 
 | 平台 | 二进制 |
 | --- | --- |
-| Windows x64 / ARM64 | `GKMD.dll`（native PE，内嵌该架构的 usbip-win2 安装器） |
-| Linux x64 / ARM64 | `libGKMD.so`（native ELF，无安装器载荷；使用主线 `vhci_hcd`） |
+| Windows x64 / ARM64 | `GKMD.dll`（native PE，内嵌该架构的 usbip-win2 主机控制器包与 root-hub filter） |
+| Linux x64 / ARM64 | `libGKMD.so`（native ELF，无驱动载荷；使用主线 `vhci_hcd`） |
 
 这些是 native 库，不是 managed assembly：通过 `gkmd_*` C ABI（`gkmd.h`）使用，
 或把源码编译进 .NET 宿主（GKME 采用后者）。v4.8.0 及更早的版本在单个 RID

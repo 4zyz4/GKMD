@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Manual probe for the Windows USB transport installer. It is not part
+       of the library build; run it elevated on a test machine, or publish it
+       self-contained and run it inside Windows Sandbox to exercise a clean
+       install. The README in this folder has the commands.
+
+       The no-install switch stages the pinned package, verifies its hashes
+       and lists the host controllers, without touching the machine. The
+       default mode also runs the idempotent install (a no-op when the
+       transport is already present). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>UsbipInstallProbe</AssemblyName>
+    <RootNamespace>UsbipInstallProbe</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\GKMD.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,11 +1,11 @@
 #if GKMD_WINDOWS
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Threading;
 
 namespace GKMD.Internal.Usbip;
@@ -13,111 +13,97 @@ namespace GKMD.Internal.Usbip;
 /// <summary>Deploys the bundled usbip-win2 transport on demand (issue #39).
 ///
 /// <para>Composite USB personas need a driver-backed USB device for their
-/// audio endpoints, which no user-mode API can create. GKMD ships
-/// the transport inside GKMD.Core.dll and installs it itself: the
-/// consumer calls <see cref="GKMD.GKContext.CreateController"/> with
-/// a composite profile and it works. There is no separate download, no
-/// second package, and nothing for a user to go find.</para>
+/// audio endpoints, which no user-mode API can create. GKMD carries the
+/// transport inside the assembly and installs it itself: the consumer calls
+/// <see cref="GKMD.GKContext.CreateController"/> with a composite profile and
+/// it works. There is no separate download, no second package, and nothing
+/// for a user to go find.</para>
 ///
-/// <para>Each build of this assembly embeds exactly one architecture's
-/// upstream release asset, unmodified: the x64 build carries the x64
-/// installer and the ARM64 build the ARM64 one, so a host ships only the
-/// payload it can use. The payload is still chosen at run time from the OS
-/// architecture rather than the process architecture, so an x64 host
-/// process running under emulation on Windows on Arm installs the ARM64
-/// transport — ARM64 Windows loads only ARM64 kernel drivers. A build whose
-/// embedded payload does not match the machine reports that instead of
-/// running an installer that cannot work. The SHA256 is verified after
-/// extraction against the digest the upstream release publishes; a mismatch
-/// throws rather than running an unverified installer. The BSD-2-Clause
-/// notice ships beside it and is written next to the binary at deploy
-/// time.</para>
+/// <para>Each build embeds exactly one architecture's usbip-win2 host
+/// controller package, unmodified: <c>usbip2_ude.inf</c>, <c>.sys</c> and
+/// <c>.cat</c> of the x64 0.9.8.1 release, or the ARM64 build of the same
+/// tag. The package is chosen at run time from the OS architecture rather
+/// than the process architecture, so an x64 host process running under
+/// emulation on Windows on Arm installs the ARM64 transport — ARM64 Windows
+/// loads only ARM64 kernel drivers. A build whose embedded package does not
+/// match the machine reports that instead of installing a driver that cannot
+/// load. Every staged file is checked against its pinned SHA-256 (the values
+/// recorded in <c>Resources/usbip/UsbipPackage.json</c>) before it is used;
+/// the BSD-2-Clause notice is written beside the package.</para>
+///
+/// <para>The SDK does not run usbip-win2's installer. It registers the host
+/// controller devnode (<c>ROOT\USBIP_WIN2\UDE</c>) with SetupDi and puts the
+/// pinned package on it through PnP
+/// (<see cref="EnsureTransportInstalled"/>), the two steps usbip-win2's own
+/// <c>devnode.exe</c> takes. That installer also installs an extension INF
+/// that adds a root-hub filter to every USB 3 root hub, which re-enumerates
+/// the whole USB tree; GKMD never installs that INF. It runs the same filter
+/// as <c>GKMDUsbipFilter</c> on its own root hub only
+/// (<see cref="EnsureHubFilter"/>), so usbaudio reads the virtual hub's bus
+/// time and no other USB hub is touched.</para>
 ///
 /// <para>Install is silent, needs the same elevation
-/// <see cref="GKMD.GKContext.InstallDriver"/> already needs, and
-/// is idempotent: present-and-working short-circuits to a no-op. Because
-/// usbip-win2's extension INF matches the generic USB 3.0 root-hub
-/// hardware ID, PnP re-enumerates the root hubs once during install,
-/// which momentarily interrupts USB devices. That happens once per
-/// machine, on the first composite controller ever created.</para></summary>
+/// <see cref="GKMD.GKContext.InstallUsbipBackend"/> already needs, and is
+/// idempotent: a host controller that answers short-circuits to a no-op.
+/// Installing only stages the signed package, registers the devnode and
+/// forces the package on it; it adds no Apps entry, uninstaller, Start menu
+/// folder or shortcut.</para></summary>
 internal static partial class UsbipDriverInstaller
 {
     public const string Version = "0.9.8.1";
     private const string NoticeFile = "THIRD-PARTY-NOTICES.txt";
 
-    /// <summary>One architecture's upstream release asset: the name it is
-    /// embedded and extracted under, and the SHA256 the GitHub release API
-    /// publishes for it. That digest is the runtime check on the extracted
-    /// copy, so a tampered or truncated resource never reaches the
-    /// installer.</summary>
-    private sealed record InstallerPayload(string Architecture, string FileName, string Sha256)
-    {
-        public string LogicalName => "GKMD.Resources." + FileName;
-    }
-
-    /// <summary>SHA256 from the release API for v.0.9.8.1
-    /// (assets USBip-0.9.8.1-x64.exe / USBip-0.9.8.1-arm64.exe).</summary>
-    private static readonly InstallerPayload s_x64Payload = new(
-        "x64", "USBip-" + Version + "-x64.exe",
-        "38cad6d4432b52d5bb9409d9ad03b72fdffc4ada4cd3a48fbeca1a2752a8518a");
-
-    private static readonly InstallerPayload s_arm64Payload = new(
-        "arm64", "USBip-" + Version + "-arm64.exe",
-        "cab7ff97f79275eeb5c5b8bb2eb3111ff6b6c4eead07d9bec9be5bd1e3a35800");
-
-    /// <summary>The payload this machine needs. Keyed on the OS architecture
-    /// rather than the process architecture: an x64 build of the host app
-    /// runs under emulation on Windows on Arm, but the kernel still loads
-    /// only ARM64 drivers, so the ARM64 installer is the one that works.
-    /// Every non-ARM64 host keeps using the x64 asset.</summary>
-    private static InstallerPayload Payload =>
-        RuntimeInformation.OSArchitecture == Architecture.Arm64 ? s_arm64Payload : s_x64Payload;
-
-    /// <summary>The architecture whose installer this build embedded ("x64"
-    /// or "arm64"), or null when neither is present. One build carries exactly
-    /// one payload, so a host can check this before offering to install and
-    /// avoid handing the user an installer for the wrong machine.</summary>
+    /// <summary>The architecture whose host controller package this build
+    /// embedded ("x64" or "arm64"), or null when neither is present. One
+    /// build carries exactly one package, so a host can check this before
+    /// offering to install and avoid installing a driver for the wrong
+    /// machine.</summary>
     internal static string? BundledArchitecture
     {
         get
         {
             var asm = typeof(UsbipDriverInstaller).Assembly;
-            foreach (InstallerPayload payload in new[] { s_x64Payload, s_arm64Payload })
-                if (asm.GetManifestResourceInfo(payload.LogicalName) != null)
-                    return payload.Architecture;
+            foreach (string arch in new[] { "x64", "arm64" })
+                if (asm.GetManifestResourceInfo($"GKMD.Usbip.{arch}.usbip2_ude.inf") != null)
+                    return arch;
             return null;
         }
     }
 
+    /// <summary>The architecture this machine needs, from the OS rather than
+    /// the process: an x64 host process under emulation on Windows on Arm
+    /// still needs the ARM64 kernel driver.</summary>
+    private static string ArchitectureName =>
+        RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64";
+
     private static readonly object s_lock = new();
-    private static bool s_verifiedThisProcess;
 
     /// <summary>True when the vhci host controller is present and started,
-    /// meaning composite personas can be created right now with no
-    /// install step.</summary>
+    /// meaning composite personas can be created right now with no install
+    /// step.</summary>
     public static bool IsInstalled => VhciClient.IsAvailable();
 
     /// <summary>Ensure the transport is installed at the ABI this build
-    /// speaks, deploying the bundled installer if it is absent and
-    /// upgrading it in place when an older usbip-win2 is present.
-    /// Idempotent and safe to call on every composite create. Returns
-    /// true when the driver is usable.</summary>
+    /// speaks. Idempotent and safe to call on every composite create. This is
+    /// a probe: it never registers a devnode or installs a package. When the
+    /// transport is absent, or present but unusable, it throws so the host UI
+    /// can ask the user to run <see cref="GKMD.GKContext.InstallUsbipBackend"/>.
+    /// Returns true when the driver is usable.</summary>
     /// <param name="progress">Optional status callback: consumers with a
-    /// UI can surface "installing controller audio support" during the
-    /// one-time install/upgrade, which briefly re-enumerates USB.</param>
+    /// UI can surface "repairing the transport" while an existing devnode is
+    /// restarted.</param>
     public static bool EnsureInstalled(Action<string>? progress = null)
     {
-        // An install/upgrade already ran this boot and Windows will not load
-        // the new transport until the next restart. The old image may still
-        // answer IOCTLs, so a presence probe is not proof the transport is
-        // usable: keep the reboot requirement sticky and refuse to build a
-        // controller against a half-loaded driver.
+        // An install already ran this boot and Windows will not load the new
+        // transport until the next restart. The old image may still answer
+        // IOCTLs, so a presence probe is not proof the transport is usable:
+        // keep the reboot requirement sticky and refuse to build a controller
+        // against a half-loaded driver.
         if (NeedsRebootThisBoot())
             throw new UsbipRebootRequiredException(RebootRequiredMessage());
 
         if (IsInstalled && VhciClient.IsCurrentAbi())
         {
-            s_verifiedThisProcess = true;
             StampOwnerHardwareId();
             return true;
         }
@@ -126,34 +112,43 @@ internal static partial class UsbipDriverInstaller
         {
             if (IsInstalled && VhciClient.IsCurrentAbi())
             {
+                StampOwnerHardwareId();
                 return true;
             }
 
-            // Installing/upgrading is the user's explicit choice now: this
-            // method only reports what is needed, and the UI turns the two
-            // exceptions below into an install or reboot prompt.
+            bool presentWithDriver = false;
+            bool presentWithoutDriver = false;
+            foreach (HostController controller in HostControllers())
+            {
+                if (!controller.Present) continue;
+                if (controller.HasDriver) presentWithDriver = true;
+                else presentWithoutDriver = true;
+            }
+
+            // A host controller with a driver that merely stopped answering
+            // is repaired by restarting it. A driverless devnode is not: the
+            // package still has to go on it, which is an install.
+            if (presentWithDriver)
+            {
+                progress?.Invoke("Repairing the existing USB transport...");
+                if (TryRestartHostController(progress) && VhciClient.IsCurrentAbi())
+                {
+                    StampOwnerHardwareId();
+                    return true;
+                }
+
+                if (NeedsRebootThisBoot())
+                    throw new UsbipRebootRequiredException(RebootRequiredMessage());
+                throw new UsbipInstallRequiredException(true, RepairRequiredMessage());
+            }
+
+            if (presentWithoutDriver)
+                throw new UsbipInstallRequiredException(true, FinishRequiredMessage());
+
             if (IsInstalled)
             {
                 if (NeedsRebootThisBoot())
                     throw new UsbipRebootRequiredException(RebootRequiredMessage());
-
-                throw new UsbipInstallRequiredException(true, UpgradeRequiredMessage());
-            }
-
-            // A machine can have usbip-win2 already (VIIPER and DS4Windows
-            // install the same transport) with its host controller merely
-            // not started, or left interface-less by an interrupted PnP
-            // operation. Restarting the devnode republishes the interface in
-            // seconds without touching the installer, so try that cheap
-            // repair before asking the user to install.
-            if (IsProductInstalled())
-            {
-                progress?.Invoke("Repairing the existing USB audio transport...");
-                if (TryRestartHostController(progress) && VhciClient.IsCurrentAbi()) return true;
-
-                if (NeedsRebootThisBoot())
-                    throw new UsbipRebootRequiredException(RebootRequiredMessage());
-
                 throw new UsbipInstallRequiredException(true, UpgradeRequiredMessage());
             }
 
@@ -161,17 +156,16 @@ internal static partial class UsbipDriverInstaller
         }
     }
 
-    /// <summary>Extract the bundled installer and run it, then report
-    /// whether the transport is usable. Called from the install prompt after
+    /// <summary>Install the transport from the package this assembly carries,
+    /// then report whether it is usable. Called from the install prompt after
     /// the user clicks install; never runs on its own.
     ///
-    /// <para><paramref name="interactive"/> shows the installer's normal UI
-    /// (the manual path). A run that Windows reports as reboot-pending,
-    /// either because the installer itself asked for one (Inno exit code
-    /// 3010) or because an upgrade applied while the running image stayed at
-    /// the old ABI, returns <see cref="UsbipInstallResult.RebootRequired"/>
-    /// and is recorded once per boot so later calls ask for the reboot
-    /// instead of reinstalling in a loop.</para></summary>
+    /// <para><paramref name="interactive"/> only selects the progress wording:
+    /// the package install is always silent. A run that the driver install
+    /// reports as reboot-pending returns
+    /// <see cref="UsbipInstallResult.RebootRequired"/> and is recorded once
+    /// per boot so later calls ask for the reboot instead of reinstalling in a
+    /// loop.</para></summary>
     public static UsbipInstallResult Install(Action<string>? progress = null, bool interactive = true)
     {
         lock (s_lock)
@@ -185,29 +179,19 @@ internal static partial class UsbipDriverInstaller
             {
                 ClearNeedsRebootMarker();
                 StampOwnerHardwareId();
+                // The transport can already be installed by another program
+                // (or by an earlier GKMD) without the root-hub filter. An
+                // explicit install is the user's chance to attach it.
+                EnsureHubFilter(progress);
                 return UsbipInstallResult.Success;
             }
 
-            InstallerPayload payload = Payload;
             progress?.Invoke(interactive
-                ? $"正在释放并启动 USBip 安装程序（{payload.Architecture}）..."
-                : $"Installing USB transport (usbip-win2 {Version}, {payload.Architecture})...");
+                ? $"正在安装 USB 传输驱动（usbip-win2 {Version}，{ArchitectureName}）..."
+                : $"Installing USB transport (usbip-win2 {Version}, {ArchitectureName})...");
 
-            string exe = ExtractInstaller();
-            InstallerOutcome outcome = RunInstaller(exe, interactive);
-            if (outcome == InstallerOutcome.Failed)
-            {
-                progress?.Invoke("安装未完成。");
-                return UsbipInstallResult.Cancelled;
-            }
-
-            // The installer itself reported success-with-reboot-pending
-            // (Inno exit code 3010). That verdict is authoritative even if
-            // the vhci interface happens to answer immediately: the root-hub
-            // extension it installs is not re-enumerated until the next boot,
-            // so imported devices do not enumerate correctly before then and
-            // the UI must ask for a reboot rather than claim success.
-            if (outcome == InstallerOutcome.RebootRequired)
+            bool reboot = EnsureTransportInstalled(progress);
+            if (reboot)
             {
                 MarkNeedsReboot();
                 progress?.Invoke("安装完成，需要重启电脑。");
@@ -219,6 +203,7 @@ internal static partial class UsbipDriverInstaller
             {
                 ClearNeedsRebootMarker();
                 StampOwnerHardwareId();
+                EnsureHubFilter(progress);
                 progress?.Invoke("USB audio transport ready.");
                 return UsbipInstallResult.Success;
             }
@@ -233,12 +218,21 @@ internal static partial class UsbipDriverInstaller
         "USB transport until the next boot. Reboot, then create the controller again.";
 
     private static string InstallRequiredMessage() =>
-        $"The usbip-win2 {Version} USB transport is not installed. Install it to create composite " +
-        "controllers.";
+        $"The usbip-win2 {Version} USB transport is not installed. Run InstallUsbipBackend " +
+        "to install the bundled driver package, then create the controller again.";
+
+    private static string FinishRequiredMessage() =>
+        $"The usbip-win2 {Version} host controller is present but has no driver. Run " +
+        "InstallUsbipBackend to finish installing the bundled driver package.";
+
+    private static string RepairRequiredMessage() =>
+        "usbip-win2's host controller is installed but not answering, and restarting it did " +
+        "not recover it. Run InstallUsbipBackend to put the bundled package back on it, or " +
+        "repair usbip-win2, and try again.";
 
     private static string UpgradeRequiredMessage() =>
-        "An older usbip-win2 is installed and cannot be used by this build. Upgrade it to " +
-        $"{Version} to create composite controllers.";
+        "An older usbip-win2 is installed and cannot be used by this build. Run " +
+        $"InstallUsbipBackend to install the bundled {Version} package.";
 
     private static string NeedsRebootMarkerPath =>
         Path.Combine(Path.GetTempPath(), $"GKMD_usbip_needs_reboot_{Version}");
@@ -251,12 +245,11 @@ internal static partial class UsbipDriverInstaller
         catch { return DateTime.MinValue; }
     }
 
-    /// <summary>True when an install or in-place upgrade already ran this
-    /// boot and Windows will not finish loading the new transport until the
-    /// next restart (the installer asked for it, or the running image stayed
-    /// at the old ABI): a reboot, not another install, is what is needed.
-    /// Compared on the boot instant, so the marker self-clears after a
-    /// restart.</summary>
+    /// <summary>True when an install already ran this boot and Windows will
+    /// not finish loading the new transport until the next restart (the
+    /// driver install asked for it, or the running image stayed at the old
+    /// ABI): a reboot, not another install, is what is needed. Compared on the
+    /// boot instant, so the marker self-clears after a restart.</summary>
     private static bool NeedsRebootThisBoot()
     {
         try
@@ -286,11 +279,9 @@ internal static partial class UsbipDriverInstaller
         try { if (File.Exists(NeedsRebootMarkerPath)) File.Delete(NeedsRebootMarkerPath); } catch { }
     }
 
-    /// <summary>Poll, bounded, until the vhci host controller is present
-    /// and accepting the current IOCTL ABI, then stamp the owner hardware
-    /// id. PnP settles asynchronously: the driver's own device arrives
-    /// quickly, while the root-hub re-enumeration its filter INF triggers
-    /// takes longer and does not gate us.</summary>
+    /// <summary>Poll, bounded, until the vhci host controller is present and
+    /// accepting the current IOCTL ABI, then stamp the owner hardware id. PnP
+    /// settles asynchronously: the driver's own device arrives quickly.</summary>
     private static bool WaitForCurrentAbi(Action<string>? progress, int timeoutMs = 60_000)
     {
         var sw = Stopwatch.StartNew();
@@ -307,38 +298,9 @@ internal static partial class UsbipDriverInstaller
         return false;
     }
 
-    /// <summary>True when usbip-win2's driver package is already in the
-    /// driver store, whether or not its host controller is currently
-    /// usable. Distinguishes "never installed here" from "installed but
-    /// not working", which need different remedies.</summary>
-    private static bool IsProductInstalled()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "pnputil.exe",
-                Arguments = "/enum-drivers",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                CreateNoWindow = true,
-            };
-            using var p = Process.Start(psi);
-            if (p == null) return false;
-            string output = p.StandardOutput.ReadToEnd();
-            if (!p.WaitForExit(TimeoutScale.Apply(30_000)))
-            {
-                try { p.Kill(entireProcessTree: true); } catch { }
-                return false;
-            }
-            return output.Contains("usbip2_ude.inf", StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
-
     /// <summary>Restart the vhci devnode so it republishes its device
     /// interface. This is the cheap repair for an installed-but-unusable
-    /// transport, and it never touches the root-hub filter INF.
+    /// transport, and it never touches a root-hub filter INF.
     ///
     /// <para>Done through CfgMgr rather than <c>pnputil /restart-device</c>
     /// because that command's <c>/deviceid</c> form does not exist on
@@ -590,127 +552,6 @@ internal static partial class UsbipDriverInstaller
 
     [DllImport("cfgmgr32.dll")]
     private static extern int CM_Reenumerate_DevNode(uint dnDevInst, uint ulFlags);
-
-    /// <summary>Extract this architecture's bundled installer and the license
-    /// notice to a per-version, per-architecture temp directory, verifying
-    /// the binary's hash. Reuses an already-extracted copy when the hash
-    /// still matches.</summary>
-    private static string ExtractInstaller()
-    {
-        InstallerPayload payload = Payload;
-        string dir = Path.Combine(Path.GetTempPath(),
-            $"GKMD_usbip_{Version}_{payload.Architecture}");
-        Directory.CreateDirectory(dir);
-        string exePath = Path.Combine(dir, payload.FileName);
-
-        if (File.Exists(exePath) && (s_verifiedThisProcess || HashMatches(exePath, payload)))
-            return exePath;
-
-        var asm = typeof(UsbipDriverInstaller).Assembly;
-        using (var stream = asm.GetManifestResourceStream(payload.LogicalName))
-        {
-            if (stream == null)
-            {
-                string? bundled = BundledArchitecture;
-                if (bundled != null)
-                    throw new InvalidOperationException(
-                        $"This GKMD build embeds only the {bundled} usbip-win2 installer, but this " +
-                        $"machine needs the {payload.Architecture} one (OS architecture " +
-                        $"{RuntimeInformation.OSArchitecture}). Ship the {payload.Architecture} " +
-                        $"build (dotnet build -r win-{payload.Architecture}) or rebuild with " +
-                        $"-p:UsbipPayloadArch={payload.Architecture}.");
-                throw new InvalidOperationException(
-                    $"The bundled usbip-win2 installer ('{payload.LogicalName}') is missing from " +
-                    "GKMD.Core.dll. Each architecture's payload is a fixed file under Resources\\ " +
-                    "embedded by GKMD.csproj; rebuild the SDK.");
-            }
-            using var fs = File.Create(exePath);
-            stream.CopyTo(fs);
-        }
-
-        if (!HashMatches(exePath, payload))
-        {
-            try { File.Delete(exePath); } catch { }
-            throw new InvalidOperationException(
-                "The extracted usbip-win2 installer failed its SHA256 check and was deleted. " +
-                "Refusing to run an unverified driver installer.");
-        }
-        s_verifiedThisProcess = true;
-
-        // Ship the BSD-2-Clause notice next to the binary, which is the
-        // license's "documentation and/or other materials provided with
-        // the distribution" requirement met at the point of deployment.
-        try
-        {
-            using var notice = asm.GetManifestResourceStream("GKMD.Resources." + NoticeFile);
-            if (notice != null)
-            {
-                using var nf = File.Create(Path.Combine(dir, NoticeFile));
-                notice.CopyTo(nf);
-            }
-        }
-        catch { /* the notice is also embedded in the assembly itself */ }
-
-        return exePath;
-    }
-
-    private static bool HashMatches(string path, InstallerPayload payload)
-    {
-        try
-        {
-            using var fs = File.OpenRead(path);
-            byte[] hash = SHA256.HashData(fs);
-            return Convert.ToHexString(hash).Equals(payload.Sha256, StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
-    }
-
-    /// <summary>Outcome of one installer run, mapping Inno Setup's exit
-    /// codes: 0 is plain success, 3010 (ERROR_SUCCESS_REBOOT_REQUIRED) is
-    /// success-with-reboot-pending, and anything else is a failure or a user
-    /// cancellation.</summary>
-    private enum InstallerOutcome
-    {
-        Success,
-        RebootRequired,
-        Failed,
-    }
-
-    /// <summary>Run the Inno Setup installer and wait for it to exit.
-    /// <paramref name="interactive"/> shows the upstream wizard; otherwise it
-    /// runs silently (the SDK path). Distinguishes plain success from
-    /// success-with-reboot-pending so the caller can honour the installer's
-    /// own reboot verdict.</summary>
-    private static InstallerOutcome RunInstaller(string exePath, bool interactive)
-    {
-        var psi = new ProcessStartInfo
-        {
-            FileName = exePath,
-            Arguments = interactive ? "" : "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
-            UseShellExecute = false,
-            CreateNoWindow = !interactive,
-        };
-
-        using var p = Process.Start(psi)
-            ?? throw new InvalidOperationException("Failed to start the usbip-win2 installer.");
-
-        // An in-place upgrade first runs the previous version's uninstaller,
-        // whose driver-package removal re-enumerates every USB root hub; that
-        // can take minutes on a busy machine. An interactive install may also
-        // wait on the user, so the budget is generous and the process is not
-        // killed: aborting an Inno uninstall half-way can leave a removed
-        // driver package behind.
-        if (!p.WaitForExit(TimeoutScale.Apply(900_000)))
-            throw new InvalidOperationException(
-                "The usbip-win2 installer did not finish within the timeout.");
-
-        return p.ExitCode switch
-        {
-            0 => InstallerOutcome.Success,
-            3010 => InstallerOutcome.RebootRequired, // ERROR_SUCCESS_REBOOT_REQUIRED
-            _ => InstallerOutcome.Failed,
-        };
-    }
 }
 
 #endif

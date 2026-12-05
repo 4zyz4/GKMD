@@ -65,7 +65,8 @@ public sealed class GKContext : IDisposable
     public static bool IsUsbipBackendAvailable => Internal.Usbip.UsbipBackend.IsAvailable;
 
     /// <summary>Issue #39: install/upgrade the USB transport now. On Windows
-    /// this runs the bundled installer silently (no series of prompts); on
+    /// this registers the host controller devnode and installs the bundled
+    /// signed driver package through PnP (no vendor installer, no wizard); on
     /// Linux it loads <c>vhci_hcd</c> through <c>modprobe</c> (through
     /// <c>pkexec</c> when this process is not root). Programmatic counterpart
     /// of the UI's install button. Idempotent, requires elevation, and reports
@@ -90,8 +91,8 @@ public sealed class GKContext : IDisposable
 
     /// <summary>Ensure the platform's USB/IP transport is usable. Idempotent.
     /// Installing now requires the user's explicit action, so this does not
-    /// run the installer itself: on Windows, when the usbip-win2 transport is
-    /// missing or too old, it throws
+    /// install the driver package itself: on Windows, when the usbip-win2
+    /// transport is missing or too old, it throws
     /// <see cref="Internal.Usbip.UsbipInstallRequiredException"/> (and
     /// <see cref="Internal.Usbip.UsbipRebootRequiredException"/> after an
     /// upgrade that only a reboot will load); on Linux it throws

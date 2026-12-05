@@ -8,7 +8,7 @@ GKMD is the **USB/IP-only edition of [HIDMaestro](https://github.com/hifihedgeho
 
 | Platform | Host controller | Preparation |
 | --- | --- | --- |
-| Windows 10 / 11 (x64, ARM64) | usbip-win2 0.9.8.1 vHCI | `net10.0-windows` NativeAOT build; the official installer is embedded in the native library and deployed on request (probe-only policy) |
+| Windows 10 / 11 (x64, ARM64) | usbip-win2 0.9.8.1 vHCI | `net10.0-windows` NativeAOT build; usbip-win2's signed host controller package (`usbip2_ude` inf/sys/cat) is embedded in the native library and installed on request (probe-only policy) |
 | Linux (mainline, 4.x+) | in-kernel `vhci_hcd` | `net10.0` NativeAOT build; `sudo modprobe vhci_hcd` (or `GKContext.InstallUsbipBackend`), plus root for attach |
 
 Linux needs no driver of GKMD's own and no downloaded installer: mainline ships both halves of USB/IP, and `vhci_hcd` is the virtual host controller that enumerates an imported device as a real one. GKMD performs the USB/IP import handshake itself and hands the connected socket to the kernel through `/sys/devices/platform/vhci_hcd.0/attach` (`port sockfd devid speed`), so it does not shell out to the `usbip` tool. A user who attaches by hand with `usbip --tcp-port <server port> attach -r 127.0.0.1 -b 1-N` also works: the server admits an import from any root process on its loopback port.
@@ -47,14 +47,14 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 | Controller creation path | Branches on `RequiresUsbipBackend`: ordinary profiles use UMDF2 + PnP, composite personas use USB/IP | **No branching; everything goes through USB/IP** (`CreateController` / `CreateControllerAt` both call `CreateUsbipController`) |
 | Driver model | UMDF2 user-mode driver `HIDMaestro.dll` + XUSB companion + INF / PnP for ordinary profiles; usbip-win2's host controller for composite personas. No kernel-mode driver. The 2.1.0 driver gives up power policy before the device is created, so the ten Xbox 360 profiles survive a system sleep | Pure USB/IP: usbip-win2 virtual host controller + vHCI on Windows, mainline's in-kernel `vhci_hcd` on Linux; **no UMDF2 driver, no INF, no PnP device node** |
 | Device node | UMDF2 path registers a root-enumerated / SWD PnP devnode and writes friendly name / ControllerIndex; composite path is a vhci USB device | No PnP devnode; device strings come directly from USB descriptors |
-| Transport installation | Since 2.0.1 the SDK embeds the unmodified `usbip2_ude.inf` / `.sys` / `.cat` for x64 and ARM64 and registers the host controller devnode itself (`InstallHostController`); it never runs usbip-win2's installer and never installs its root-hub filter, and it records what it installed | `UsbipDriverInstaller` embeds the official (Inno) installer for the build's architecture — `USBip-0.9.8.1-x64.exe` in the x64 build, `USBip-0.9.8.1-arm64.exe` in the ARM64 build — and runs it when the OS architecture calls for it |
-| usbip-win2 version | 0.9.8.1, x64 + ARM64 payloads | 0.9.8.1 installer payload, one per build (x64 / ARM64); `VhciClient` speaks the **0.9.8.1 / 0.9.8.0 / 0.9.7.x** request layouts and probes the installed driver for the one it has |
+| Transport installation | Since 2.0.1 the SDK embeds the unmodified `usbip2_ude.inf` / `.sys` / `.cat` for x64 and ARM64 and registers the host controller devnode itself (`InstallHostController`); it never runs usbip-win2's installer and never installs its root-hub filter, and it records what it installed | `UsbipDriverInstaller` embeds the same signed `usbip2_ude` inf/sys/cat and `usbip2_filter.sys` for the build's architecture under `Resources/usbip/`, registers `ROOT\USBIP_WIN2\UDE` with SetupDi and installs the package through `UpdateDriverForPlugAndPlayDevices`. It never runs usbip-win2's installer; it runs the filter as `GKMDUsbipFilter` on its own root hub only, so no other USB hub is touched. There is no install record or uninstaller yet |
+| usbip-win2 version | 0.9.8.1, x64 + ARM64 payloads | 0.9.8.1 host controller package, one per build (x64 / ARM64); `VhciClient` speaks the **0.9.8.1 / 0.9.8.0 / 0.9.7.x** request layouts and probes the installed driver for the one it has |
 | USB/IP receive mode | Always the IRP receive path (`wsk_events` left false); no selectable mode | Adds `UsbipReceiveMode.LowLatency` (default) / `ZeroCopy` on 0.9.8.x; 0.9.7.x always uses the MDL path |
 | Installation policy | Silently installs the bundled transport on the first composite create; `InstallDriver()` does the same for UMDF2 | **Probe only**; throws `UsbipInstallRequiredException` / `UsbipRebootRequiredException` when missing/outdated, leaving installation to the host app |
 | Audio engine | Composite personas carry USB Audio over USB/IP; the SDK installs the transport for them | `UsbAudioEngine?`, created only when the profile declares a USB Audio streaming interface |
 | Controller index / identity release | Lease + reservation system, identity keys, multi-program coexistence (a keyless 1.12.0 program lands at transport index 64+) | Tears down the USB/IP device first, then releases the index (avoids port reuse races during fast switching) |
 | Uninstall | `HMUninstall` / `HIDMaestroUninstall.exe` removes controllers, driver packages, certificate, registry keys and files; 2.1.0 can also remove usbip-win2 and its root-hub filter, and deletes a device's records only after the device has left the tree | No uninstall API or tool; the host app handles teardown (`UsbipBackend.DetachAllOwned`) |
-| Architecture | One AnyCPU DLL carrying driver and transport payloads for x64 and ARM64 | Four NativeAOT builds: Windows x64 / ARM64 (each embedding only its own usbip-win2 installer) and Linux x64 / ARM64 (no installer payload) |
+| Architecture | One AnyCPU DLL carrying driver and transport payloads for x64 and ARM64 | Four NativeAOT builds: Windows x64 / ARM64 (each embedding only its own usbip-win2 host controller package) and Linux x64 / ARM64 (no driver payload) |
 | Diagnostic log | `DeviceOrchestrator.LogDiag` | Replaced with `Debug.WriteLine` |
 
 ### 2. Profiles and device behavior
@@ -79,8 +79,9 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 | --- | --- | --- |
 | GIP over USB/IP | `Usbip/GipProtocol.cs`, `Usbip/GipResponder.cs`, `Usbip/GipLog.cs` | Xbox One (`045E:02EA`) and Xbox Series X\|S (`045E:0B12`) are vendor-class USB devices answering the full GIP handshake (HELLO / announce / identify / status), 14-byte `gip_gamepad_pkt_input`, guide virtual key, and host commands (power / LED / rumble / identify). Xbox One starts from the real 214-byte gamepad metadata and appends the PC security opt-out as a fourth interface (keeping `INavigationController`), producing a 230-byte blob; the previous 182-byte sample metadata made `xboxgip` bugcheck on create |
 | Selectable USB/IP receive mode (Windows) | `Usbip/VhciClient.cs`, `Usbip/UsbipBackend.cs` | `UsbipReceiveMode.LowLatency` (default, `wsk_events`) / `ZeroCopy` (MDL) on 0.9.8.x |
+| USB root-hub filter (Windows) | `Usbip/UsbipDriverInstaller.HubFilter.cs`, `Resources/usbip/` | Runs `usbip2_filter.sys` as `GKMDUsbipFilter` on GKMD's own root hub only. It answers `QueryBusTime` for `usbaudio.sys` (shared-mode speaker streams keep their 10 ms periods) and forwards select-configuration / select-interface / pipe-reset to the host controller. The hub is restarted only while empty, under a cross-process gate shared with `VhciClient.Attach` |
 | Probe-only installation | `Usbip/UsbipInstallRequiredException.cs`, `Usbip/UsbipRebootRequiredException.cs` | The library never installs a driver behind the host's back; the host UI turns "needs install / needs reboot" into a prompt |
-| Windows on Arm | `Usbip/UsbipDriverInstaller.cs`, `Resources/USBip-0.9.8.1-arm64.exe` | A separate ARM64 NativeAOT build carries the ARM64 installer and exports the same C ABI. The payload is still chosen by the **OS** architecture, so an x64 host process under emulation installs the ARM64 driver — the only kind ARM64 Windows can load — and a build carrying the wrong payload reports that instead of running an installer that cannot work |
+| Windows on Arm | `Usbip/UsbipDriverInstaller.cs`, `Resources/usbip/arm64/` | A separate ARM64 NativeAOT build carries the ARM64 `usbip2_ude` package and `usbip2_filter.sys` and exports the same C ABI. The payload is still chosen by the **OS** architecture, so an x64 host process under emulation installs the ARM64 driver — the only kind ARM64 Windows can load — and a build carrying the wrong payload reports that instead of installing a driver that cannot work |
 | Linux (in-kernel `vhci_hcd`) | `Usbip/VhciClient.Linux.cs`, `Usbip/TcpConnectionOwner.Linux.cs`, `Usbip/UsbipDriverInstaller.Linux.cs` | The same engine with no extra kernel driver: the `OP_REQ_IMPORT` handshake runs in managed code and the socket is handed to mainline `vhci_hcd` through its sysfs `attach` file. `modprobe vhci_hcd` replaces the installer, `/proc/net/tcp` admission replaces the System-PID rule, and detach waits for the kernel's asynchronous disconnect |
 | Code-defined profile registry | `StaticProfileRegistry.cs` | Built-in personas are ordinary C# and carry no JSON or reflection dependency |
 | Code-side Sony handlers | `Usbip/SonyTestCommandHandler.cs`, `Usbip/UsbipEmulatedDevice.cs` | DualSense test commands (torch/telemetry, Type2 tracability, BT MAC/patch, battery voltage) and DualShock 4 `0x20` / `0x81` feature reports (`0x03030301` challenge response) |
@@ -95,12 +96,12 @@ Only fixes that apply to the pure USB/IP design were synced. The following upstr
 - **1.6.0 – 1.7.3**: virtual VR controllers and the OpenVR driver, Valve personas (Steam Controller, Steam Deck), the Steam Controller 2 raw report, WGI gamepad presentation for the Xbox 360 family, legacy `GetControllerState`, native binary stamping.
 - **1.8.0 – 1.12.0**: the identity / audio / DualShock 4 fixes (the USB/IP-relevant ones **are** synced; see below), the Switch 2 Pro with motion (1.11.0), 103 keyboard/mouse profiles and the keyboard/mouse API (1.12.0), and other catalog and persona work.
 - **2.0.0**: devices-as-data report fields, feature answers, protocols and report programs; the `ProgramForm` compiler / interpreter; `deviceModelFrom` models; strict profile validation with JSON paths; `HMPort`; identity keys and leases; `HMBuildInfo`; NativeAOT support; ARM64 driver/transport payloads; the Wii U GameCube adapter; the PS Move and DualShock 3 data forms; the 337-profile catalog.
-- **2.0.1 – 2.0.3**: direct installation of usbip-win2's host controller files without running its installer, `HMUninstall` / `HIDMaestroUninstall.exe`, removal of the usbip-win2 host controller and root-hub filter, and the Valve persona corrections.
+- **2.0.1 – 2.0.3**: the direct host-controller installation **is** synced in the narrow form GKMD needs (the signed `usbip2_ude` package, registered through SetupDi; section 3). `HMUninstall` / `HIDMaestroUninstall.exe`, removal of the usbip-win2 host controller and root-hub filter, and the Valve persona corrections are not.
 - **2.1.0**: the new driver build (power policy released so the Xbox 360 family survives sleep), `UmdfHostPriority = PriorityHigh` for every driver host and highest-priority device clocks, the removal and cleanup rule that asks the device first and retries a refusal in the background, the longer `hmswd.exe` and `pnputil` waits, the xusb22-style rule for the Xbox 360 companion's readers, profile objects returned as snapshots, and the VR submit / haptic-slot locking. The zero-allocation USB/IP and submit-path work that applies to a pure USB/IP engine **is** synced (section 7); the 2.1.0 timing fixes that depend on the driver's frame cache or per-connection URB ownership are not.
 
-The **USB/IP runtime** fixes from 2.0.0 *are* synced (host-controller-only imports, handshake limits, dead-server sweeps, location-based detach, disposal and audio-event hardening; see the sync list in section 7), together with the 2.0.x and 2.1.0 zero-allocation frame, output, control and submit paths. What GKMD does not carry is the 2.0 data model, the identity/lease system, the 2.0.1–2.1.0 installer/uninstaller and removal work, and the remaining 2.1.0 driver-side and USB/IP timing fixes.
+The **USB/IP runtime** fixes from 2.0.0 *are* synced (host-controller-only imports, handshake limits, dead-server sweeps, location-based detach, disposal and audio-event hardening; see the sync list in section 7), together with the 2.0.x and 2.1.0 zero-allocation frame, output, control and submit paths. What GKMD does not carry is the 2.0 data model, the identity/lease system, the 2.0.1–2.1.0 uninstaller/removal and root-hub-filter work, and the remaining 2.1.0 driver-side and USB/IP timing fixes.
 
-GKMD instead keeps the official usbip-win2 installer, the probe-only policy, the code-defined static registry and the 1.x-derived controller API.
+GKMD instead keeps the probe-only policy, its own direct host-controller install from the embedded signed package (no vendor installer), the code-defined static registry and the 1.x-derived controller API.
 
 ### 5. Build / project differences
 
@@ -111,15 +112,15 @@ GKMD instead keeps the official usbip-win2 installer, the probe-only policy, the
 | Platform | AnyCPU | x64 and ARM64, one NativeAOT build per RID |
 | Namespaces | `HIDMaestro` / `.Internal` / `.Internal.Usbip` | `GKMD` / `.Internal` / `.Internal.Usbip` |
 | Directory structure | `sdk/HIDMaestro.Core/` + `Internal/` + `Internal/Usbip/` + `ProgramForm/` + `Internal/Uninstall/` | Flattened to the root + the `Usbip/` subdirectory |
-| Driver resources | Embeds UMDF2 driver + XUSB companion + SWD helper + INFs + signing/catalog tools + OpenVR driver + `usbip2_ude` files, for x64 and ARM64 | **Embeds no kernel or UMDF2 driver and no signing/catalog tools**; each build embeds one of `Resources/USBip-0.9.8.1-x64.exe` / `Resources/USBip-0.9.8.1-arm64.exe` plus `THIRD-PARTY-NOTICES.txt` |
-| usbip-win2 acquisition | Build-time `prepare_usbip.ps1` unpacks the pinned 0.9.8.1 installers into per-architecture host-controller files | Embeds 0.9.8.1 directly, no download target; SHA-256 verified at runtime |
+| Driver resources | Embeds UMDF2 driver + XUSB companion + SWD helper + INFs + signing/catalog tools + OpenVR driver + `usbip2_ude` files, for x64 and ARM64 | **Embeds no UMDF2 driver and no signing/catalog tools**; each build embeds one architecture's signed `usbip2_ude` inf/sys/cat and `usbip2_filter.sys` from `Resources/usbip/`, plus `THIRD-PARTY-NOTICES.txt` |
+| usbip-win2 acquisition | Build-time `prepare_usbip.ps1` unpacks the pinned 0.9.8.1 installers into per-architecture host-controller files | The unpacked 0.9.8.1 files are committed under `Resources/usbip/`; hashes are recorded in `UsbipPackage.json` and verified again at runtime. No download target |
 | Profile source | 348 JSON files under `profiles/`; the 2.1.0 catalog exposes 337 built-in profiles, compiled into the assembly with source-generated JSON | No JSON resources, constructed in code by `StaticProfileRegistry.cs` |
 | Resource logical names | `HIDMaestro.*` | `GKMD.Resources.*` |
 | Runtime identifiers | `Global\HIDMaestro*`, `HIDMAESTRO_TIMEOUT_SCALE`, `HKLM\SOFTWARE\HIDMaestro*` | `Global\GKMD*`, `GKMD_TIMEOUT_SCALE`, `HKLM\SOFTWARE\GKMD*` |
 | Two-phase build | Required (build the native UMDF2 driver, companion, SWD helper and OpenVR driver for x64/ARM64 first, then the SDK) | Not required; resources are fixed files |
 | Version | `2.1.0` | `4.11.0.0` (follows GKME) |
 | AOT / trimming | `IsAotCompatible=true`; source-generated JSON, `LibraryImport`, AOT analyzers fail the build on warnings; ships NativeAOT-ready | `PublishAot=true`; every released artifact is native and exported through the `gkmd_*` C ABI; reflection-based `System.Text.Json` in `GKLayoutLoader.cs` is suppressed locally |
-| ARM64 | Driver and usbip payloads for x64 and ARM64 in one DLL | Four NativeAOT builds; the Windows ARM64 build embeds only the ARM64 installer, and the payload is selected by OS architecture |
+| ARM64 | Driver and usbip payloads for x64 and ARM64 in one DLL | Four NativeAOT builds; the Windows ARM64 build embeds only the ARM64 host controller package, and the payload is selected by OS architecture |
 | Host integration | Generic SDK | GKME compiles the sources into its own AOT image; consumers of the zip use the `gkmd_*` C ABI |
 
 ### 6. Removed from the 1.5.1 base (appendix)
@@ -162,7 +163,9 @@ These are the changes GKMD made to the 1.5.1 files. Upstream 2.1.0 has since rew
 | `UsbConfigurationSpec.cs` | Adds `InputReportSize`, `VendorRequests` (including the `VendorControlRequest` type), `Gip`, `ResolutionMultiplier`; comments changed to describe a USB/IP persona descriptor set |
 | `UsbDescriptorSet.cs` | `ReportDescriptor` is nullable, adds `HasHidInterface` / `InputEndpoint`; parses the vendor 0x21 class descriptor; the HID interface becomes optional; adds `GetClassDescriptor`; iSerial returns the real serial number; varies a captured serial per controller index and serves a stable synthetic serial for profiles that carry none (upstream 1.8.0 identity fix) |
 | `UsbipBackend.cs` | `Attach` passes `UsbipReceiveMode.LowLatency`; the stale sweep detaches only imports whose server is gone and cancels only dead locations' attempts; a failed attach detaches a raced import; `UsbipBackendHandle.Dispose` detaches by location, waits for it to leave the list (with one retry) and cancels its attempts |
-| `UsbipDriverInstaller.cs` | Pins **0.9.8.1** and verifies that release's SHA-256; `EnsureInstalled` validates the ABI and throws "needs install / needs reboot" exceptions; adds `Install(interactive)`, Inno exit code parsing (0/3010), `NeedsRebootThisBoot` flag, `WaitForCurrentAbi`, `IsCurrentAbi`; calls `VhciClient.IsCurrentAbi()` so 0.9.8.1 / 0.9.8.0 / 0.9.7.x are all recognized; `StampOwnerHardwareId` enumerates `ROOT\USB\0000..000F` and stamps each |
+| `UsbipDriverInstaller.cs` | Pins **0.9.8.1** and verifies the staged package's per-file SHA-256; `EnsureInstalled` is probe-only and throws "needs install / needs repair / needs reboot" exceptions; `Install` registers the host controller devnode and installs the embedded package through PnP (no vendor installer); keeps `NeedsRebootThisBoot`, `WaitForCurrentAbi`, `IsCurrentAbi`; calls `VhciClient.IsCurrentAbi()` so 0.9.8.1 / 0.9.8.0 / 0.9.7.x are all recognized; `StampOwnerHardwareId` enumerates `ROOT\USB\0000..000F` and stamps each |
+| `Usbip/UsbipDriverInstaller.HostController.cs` | New: stages the signed `usbip2_ude` inf/sys/cat into an administrators-only `%ProgramData%\GKMD\usbip\<version>-<arch>` directory, verifies each hash, enumerates existing `ROOT\USB` controllers, registers `ROOT\USBIP_WIN2\UDE` with SetupDi, forces the package on it with `UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE)`, and finishes an interrupted install; a `Global\GKMD-USBIP-INSTALL` mutex serialises it machine-wide |
+| `Usbip/UsbipDriverInstaller.HubFilter.cs` | New: writes `usbip2_filter.sys` to `%SystemRoot%\System32\drivers\GKMDUsbipFilter_<hash8>.sys`, creates the on-demand kernel service `GKMDUsbipFilter`, lists it only in GKMD's own root hub's `UpperFilters`, and restarts that hub only while it is empty; a `Global\GKMD-USBIP-HUBRESTART` gate is shared with `VhciClient.Attach`, and a filter that fails to start is unlisted and noted so it is not retried until the next pin |
 | `VhciClient.cs` | Speaks **three vHCI layouts** and probes for the installed one: 0.9.8.1 (`plugin_hardware` 1124, stop 1108, row 1132, `location_hash` after `port`), 0.9.8.0 (1120 / 1104 / 1128) and 0.9.7.x (1100 / 1104 / 1108, no `wsk_events`); `Attach` adds a `UsbipReceiveMode` parameter; `Detach` normalizes ≤0 to `PORT_ALL(-1)`; adds `WaitForPortDetached`, `DetachLocation`, `FindLocation`, `SamePort`, `WaitForLocationDetached`, batched `StopAttachAttempts`, `IsCurrentAbi`, `InstalledLayout`, `UsbipReceiveMode` |
 | `UsbipServer.cs` | `Unregister` adds identity validation (prevents an old device from mistakenly deleting a new one); adds host-controller-only import admission, handshake deadline and cap, GKMD's own port range with an OS-assigned fallback, re-attach cancellation for an unknown bus id, claim cleanup on a failed reply, and an import that ends when its device is disposed |
 | `Usbip/TcpConnectionOwner.cs` | New: maps an accepted loopback connection to its owning PID through `GetExtendedTcpTable`, so only the kernel WSK connection (System, PID 4) may import |
@@ -215,16 +218,16 @@ These 2.2.0–2.4.1 changes live entirely in the USB/IP transport, sweep and dev
 - **No-ID output reports**: a descriptor without `0x85` items publishes report ID 0 and the whole data on interrupt OUT and `SET_REPORT`, instead of reading the first data byte as a report ID. Keyboards, mice and the raw Xbox 360 output therefore match what the UMDF2 driver puts in the ring.
 - **Precision touchpad, touchscreen and pen**: three new built-in personas, `precision-touchpad`, `touchscreen` and `pen`. `HidDescriptorBuilder` emits each digitizer descriptor and the feature answers Windows reads and writes at start (including the touchpad's 257-byte certification report). `GKController.SubmitTouch` / `SubmitPen` pack contacts and pen state from the descriptor, and `TouchDeviceMode` exposes the Device Mode Windows writes.
 - **1024-byte input lane**: GKMD has no UMDF2 driver, so it does not need upstream's separate wide-frames section; the input section's extended lane grows from 80 to 1024 bytes, carrying a 10-contact touchscreen's 104-byte report and a 257-byte feature answer whole. A multi-report touch submit hands each frame to the pump in turn through an in-process input-read event, so a later frame cannot overwrite an earlier one.
+- **Root-hub filter on GKMD's own hub**: `usbip2_filter.sys` is embedded and run as `GKMDUsbipFilter`, listed only in GKMD's own host controller root hub's `UpperFilters`. It answers `QueryBusTime` for `usbaudio.sys`, so a shared-mode render no longer takes the speaker stream in 20 ms pairs, and it forwards select-configuration, select-interface and pipe-reset to the host controller. The hub is restarted for the filter only while it carries no device, under a cross-process gate that `VhciClient.Attach` holds too. The vendor's extension INF, which would add the filter to every USB 3 root hub, is never installed.
 
 One GKMD-specific change accompanies these: the server listens on its own `37286..37301`, clear of HIDMaestro's `18509..18524` / `28509..28524` and FlexInput's `18008`, so the two can run side by side without either taking the other's imports. If the range is full, it falls back to an OS-assigned loopback port.
 
-Not synced because they do not apply or are outside GKMD's pure USB/IP runtime: owner records and transport-index leases (identity/coexistence system), direct installation of usbip-win2's host controller and `HMUninstall` (GKMD keeps the official installer and the probe-only policy), the 2.0 data model, and the 2.1.0 driver-side work (power policy, host and clock priorities, removal retries, helper/`pnputil` waits, the xusb22 reader rule). The 2.1.0 USB/IP timing fixes that depend on the driver's frame cache or per-connection URB ownership are also not ported: a gamepad's pump still keeps a short queue and serves the oldest frame instead of replacing the frame no read took; an old connection clears its reads only after releasing the device, so a new import can claim in that window; an unlink still removes a parked read and answers `-ECONNRESET` rather than dropping an already-taken read's answer and returning status 0 after it; audio URBs do not carry their connection; and the attach layout probe and the TCP-table size are not cached. Upstream's ARM64 *driver* payloads stay unsynced for the same reason, but GKMD ships the upstream ARM64 *installer* in a separate ARM64 build of the same assembly, so Windows on Arm is supported.
+Not synced because they do not apply or are outside GKMD's pure USB/IP runtime: owner records and transport-index leases (identity/coexistence system), the `HMUninstall`/removal system and install records (GKMD now direct-installs the host controller itself, but keeps the probe-only policy and has no uninstall API), the 2.0 data model, and the 2.1.0 driver-side work (power policy, host and clock priorities, removal retries, helper/`pnputil` waits, the xusb22 reader rule). The 2.1.0 USB/IP timing fixes that depend on the driver's frame cache or per-connection URB ownership are also not ported: a gamepad's pump still keeps a short queue and serves the oldest frame instead of replacing the frame no read took; an old connection clears its reads only after releasing the device, so a new import can claim in that window; an unlink still removes a parked read and answers `-ECONNRESET` rather than dropping an already-taken read's answer and returning status 0 after it; audio URBs do not carry their connection; and the attach layout probe and the TCP-table size are not cached. Upstream's ARM64 *driver* payloads stay unsynced for the same reason, but GKMD ships the upstream ARM64 *host controller package* in a separate ARM64 build of the same assembly, so Windows on Arm is supported.
 
 These 2.2.0–2.4.1 USB/IP-layer changes are also not in GKMD, because they depend on the 2.0 data model, the UMDF2 driver or profiles GKMD does not build:
 
 - **XUSB / GIP device functions**: upstream presents `xusbCompanion` and `xinputhid` profiles on USB/IP from model data (`usbFunction` / `gipFunction`); GKMD's Xbox 360 / One / Series personas already carry their own descriptors and GIP responder and have no matching JSON model.
 - **USB record ledger and node stamps**: `UsbRecords`, `UsbNodeStamp`, `UsbPresentation` and `UsbipRemoval` serve 2.0 owner records, `xinputhid` naming and uninstall; GKMD has no uninstall API and no device records.
-- **usbip-win2 root-hub filter**: 2.4.0 runs usbip-win2's filter on its own host controller's root hub and gates attaches while it restarts; GKMD uses the official installer and registers no filter.
 - **PID block**: `UsbipEmulatedDevice.Pid` serves the FFB feature block for profiles with the PID usage page; GKMD's static profiles contain no PID device.
 - **HID-collection and first-install waits after a create**: they depend on `DeviceOrchestrator`'s PnP observation; GKMD returns the controller once the attach returns.
 
@@ -257,14 +260,18 @@ GKMD/
 │   ├── TcpConnectionOwner.Linux.cs # /proc/net/tcp uid admission
 │   ├── UsbipEmulatedDevice.cs  # Device-side behavior (HID / GIP / Switch / vendor)
 │   ├── UsbDescriptorSet.cs / UsbConfigurationSpec.cs
-│   ├── UsbipDriverInstaller.cs # Deploy/upgrade usbip-win2 (Windows)
+│   ├── UsbipDriverInstaller.cs # Probe + install the usbip-win2 transport (Windows)
+│   ├── UsbipDriverInstaller.HostController.cs # Stage, register and PnP-install usbip2_ude (Windows)
+│   ├── UsbipDriverInstaller.HubFilter.cs # GKMDUsbipFilter on GKMD's own root hub (Windows)
 │   ├── UsbipDriverInstaller.Linux.cs # modprobe vhci_hcd (Linux)
 │   ├── UsbipInstallRequiredException.cs / UsbipRebootRequiredException.cs
 │   ├── GipProtocol.cs / GipResponder.cs / GipLog.cs
 │   └── SonyTestCommandHandler.cs
 └── Resources/
-    ├── USBip-0.9.8.1-x64.exe    # upstream Inno installer, embedded by the x64 build
-    ├── USBip-0.9.8.1-arm64.exe  # upstream Inno installer, embedded by the ARM64 build
+    ├── usbip/                    # signed usbip-win2 0.9.8.1 transport
+    │   ├── UsbipPackage.json     # provenance and per-file SHA-256
+    │   ├── x64/                  # usbip2_ude.inf / .sys / .cat and usbip2_filter.sys, embedded by the x64 build
+    │   └── arm64/                # the same files for Windows on Arm
     └── THIRD-PARTY-NOTICES.txt
 ```
 
@@ -313,7 +320,7 @@ Cross-compilation constraints:
 - Linux ARM64 on an x64 Linux host needs `aarch64-linux-gnu-objcopy` (the
   binutils cross package) and `-p:ObjCopyName=aarch64-linux-gnu-objcopy`.
 
-The Windows x64 build embeds the x64 usbip-win2 installer and the ARM64 build
+The Windows x64 build embeds the x64 usbip2_ude package and the ARM64 build
 the ARM64 one; the RID selects `UsbipPayloadArch`, and a host that sets its RID
 in its own project file can forward it explicitly with
 `-p:UsbipPayloadArch=arm64`. Any value other than `x64` / `arm64` fails the
@@ -336,8 +343,8 @@ GKMD sources into its own AOT image instead of using `ProjectReference`:
 ```xml
 <Compile Include="..\GKMD\**\*.cs"
          Exclude="..\GKMD\bin\**;..\GKMD\obj\**;..\GKMD\tools\**;..\GKMD\Native\**;..\GKMD\AssemblyInfo.cs" />
-<EmbeddedResource Include="..\GKMD\Resources\USBip-0.9.8.1-$(UsbipPayloadArch).exe">
-  <LogicalName>GKMD.Resources.USBip-0.9.8.1-$(UsbipPayloadArch).exe</LogicalName>
+<EmbeddedResource Include="..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.inf;..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.sys;..\GKMD\Resources\usbip\$(UsbipPayloadArch)\usbip2_ude.cat">
+  <LogicalName>GKMD.Usbip.$(UsbipPayloadArch).%(Filename)%(Extension)</LogicalName>
 </EmbeddedResource>
 ```
 
@@ -360,10 +367,10 @@ Functions returning `int` use `0` for success and `-1` for failure;
 are written into a caller buffer (pass `NULL` / `0` to query the size).
 Output callbacks run on the controller's reader thread and must be fast.
 
-The embedded usbip-win2 payload survives NativeAOT publishing: the x64
-`GKMD.dll` still returns the full installer through
+The embedded usbip-win2 package survives NativeAOT publishing: the x64
+`GKMD.dll` still returns `usbip2_ude.inf/.sys/.cat` through
 `Assembly.GetManifestResourceStream`, and the ARM64 build carries the ARM64
-asset. The only reflection-based JSON paths (`GKLayoutLoader.cs`,
+files. The only reflection-based JSON paths (`GKLayoutLoader.cs`,
 `System.Text.Json` layout load/save) are annotated locally with
 `#pragma warning disable IL2026, IL3050`; a host that serializes layouts at
 runtime must keep the `GKLayout*` types alive (for example with a
@@ -381,8 +388,8 @@ library** built for that platform, the C header `gkmd.h`, `LICENSE` and
 
 | Platform | Binary |
 | --- | --- |
-| Windows x64 / ARM64 | `GKMD.dll` (native PE, embeds that architecture's usbip-win2 installer) |
-| Linux x64 / ARM64 | `libGKMD.so` (native ELF, no installer payload; mainline `vhci_hcd`) |
+| Windows x64 / ARM64 | `GKMD.dll` (native PE, embeds that architecture's usbip-win2 host controller package and root-hub filter) |
+| Linux x64 / ARM64 | `libGKMD.so` (native ELF, no driver payload; mainline `vhci_hcd`) |
 
 These are native libraries, not managed assemblies: use them through the
 `gkmd_*` C ABI (`gkmd.h`) or compile the sources into a .NET host (GKME does

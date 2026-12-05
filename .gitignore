@@ -19,7 +19,6 @@
 *.dll
 *.pdb
 *.exe
-!Resources/USBip-*.exe
 *.binlog
 *.log
 

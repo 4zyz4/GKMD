@@ -103,6 +103,23 @@ internal static partial class VhciClient
     /// running. Requires no elevation.</summary>
     public static bool IsAvailable() => TryGetInterfacePath() != null;
 
+    /// <summary>Every present host controller's interface path, each
+    /// null-terminated, or null when there is none. Used by the root-hub
+    /// filter pass to notice a host controller that appeared or was
+    /// reinstalled under it.</summary>
+    internal static string? InterfaceList()
+    {
+        var guid = VhciInterfaceGuid;
+        uint cr = CM_Get_Device_Interface_List_SizeW(out uint len, ref guid, null,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (cr != 0 || len <= 1) return null;
+        var buf = new char[len];
+        cr = CM_Get_Device_Interface_ListW(ref guid, null, buf, len,
+            CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if (cr != 0 || buf[0] == '\0') return null;
+        return new string(buf, 0, (int)len).TrimEnd('\0');
+    }
+
     public static string? TryGetInterfacePath()
     {
         var guid = VhciInterfaceGuid;
@@ -193,10 +210,14 @@ internal static partial class VhciClient
     public static int Attach(string host, int port, string busid,
                              UsbipReceiveMode receiveMode = UsbipReceiveMode.LowLatency)
     {
-        // A program killed inside an earlier attach's handshake holds the
-        // host controller's attach path until its connection ends, and this
-        // request would wait behind it. End those connections first so the
-        // request returns instead of hanging (TcpConnectionOwner).
+        // Never onto a root hub that a restart for its filter is taking away
+        // (UsbipDriverInstaller.HoldHubRestartGate). A program killed inside
+        // an earlier attach's handshake holds the host controller's attach
+        // path until its connection ends, and this request would wait behind
+        // it. The gate's wait ends those connections as it goes
+        // (TcpConnectionOwner), and the call is repeated after the wait for a
+        // program on an SDK before the gate existed.
+        using var gate = UsbipDriverInstaller.HoldHubRestartGate(EndAttachesOfExitedPrograms);
         EndAttachesOfExitedPrograms();
         using var h = Open();
         var layout = Probe(h.Handle, out _, out _);
@@ -352,7 +373,7 @@ internal static partial class VhciClient
     /// <c>sizeof</c> (USBIP_ERROR_ABI), so the probe proves both presence
     /// and that this build can speak to it. Used by
     /// <see cref="UsbipDriverInstaller"/> to decide whether the bundled
-    /// installer must be deployed or an older usbip-win2 upgraded.</summary>
+    /// package must be installed or an older usbip-win2 updated.</summary>
     public static bool IsCurrentAbi()
     {
         try

@@ -3,12 +3,14 @@
   <PropertyGroup>
     <!-- Two target frameworks, each published as a NativeAOT shared library.
          The Windows build rides usbip-win2's vhci host controller and carries
-         the upstream installer for this architecture; the Linux build rides
-         the in-kernel vhci-hcd driver that mainline Linux already provides
-         (module `vhci_hcd`), so it embeds no installer and needs no
-         out-of-tree kernel module. The released binary is native and exposes
-         the gkmd_* C ABI in Native/GKMDNative.cs; GKME compiles these sources
-         into its own AOT image instead of using ProjectReference. -->
+         that architecture's signed host controller package (usbip2_ude
+         inf/sys/cat) plus its root-hub filter (usbip2_filter.sys); the Linux
+         build rides the in-kernel vhci-hcd driver that
+         mainline Linux already provides (module `vhci_hcd`), so it embeds no
+         driver package and needs no out-of-tree kernel module. The released
+         binary is native and exposes the gkmd_* C ABI in Native/GKMDNative.cs;
+         GKME compiles these sources into its own AOT image instead of using
+         ProjectReference. -->
     <TargetFrameworks>net10.0-windows;net10.0</TargetFrameworks>
     <OutputType>Library</OutputType>
     <AssemblyName>GKMD</AssemblyName>
@@ -41,27 +43,32 @@
   </PropertyGroup>
 
   <!-- One native binary per architecture: every Windows build embeds exactly
-       one usbip-win2 installer, so a host ships only the payload its machines
-       can load. The choice follows the RuntimeIdentifier when one is given
-       (`dotnet publish -r win-arm64`), and can be set directly with
-       -p:UsbipPayloadArch=arm64 by a host that sets its RID in its own project
-       file instead of on the command line. Without either, the build is the
-       x64 one. The Linux build embeds no installer at all: mainline Linux
-       already has the vhci-hcd USB/IP driver. -->
+       one architecture's usbip-win2 host controller package (the signed
+       usbip2_ude inf/sys/cat) and root-hub filter (usbip2_filter.sys), so a
+       host ships only the payload its machines can load. The files are the
+       unmodified upstream 0.9.8.1 package, listed with their SHA-256 in
+       Resources/usbip/UsbipPackage.json and verified again by the SDK before
+       it stages them. The choice follows the
+       RuntimeIdentifier when one is given (`dotnet publish -r win-arm64`),
+       and can be set directly with -p:UsbipPayloadArch=arm64 by a host that
+       sets its RID in its own project file instead of on the command line.
+       Without either, the build is the x64 one. The Linux build embeds no
+       driver package at all: mainline Linux already has the vhci-hcd USB/IP
+       driver. -->
   <PropertyGroup>
     <UsbipPayloadArch Condition="'$(UsbipPayloadArch)' == '' and '$(RuntimeIdentifier)' != '' and $(RuntimeIdentifier.ToLowerInvariant().Contains('arm64'))">arm64</UsbipPayloadArch>
     <UsbipPayloadArch Condition="'$(UsbipPayloadArch)' == ''">x64</UsbipPayloadArch>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows' and '$(UsbipPayloadArch)' == 'arm64'">
-    <EmbeddedResource Include="Resources/USBip-0.9.8.1-arm64.exe">
-      <LogicalName>GKMD.Resources.USBip-0.9.8.1-arm64.exe</LogicalName>
+    <EmbeddedResource Include="Resources/usbip/arm64/usbip2_ude.inf;Resources/usbip/arm64/usbip2_ude.sys;Resources/usbip/arm64/usbip2_ude.cat;Resources/usbip/arm64/usbip2_filter.sys">
+      <LogicalName>GKMD.Usbip.arm64.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows' and '$(UsbipPayloadArch)' != 'arm64'">
-    <EmbeddedResource Include="Resources/USBip-0.9.8.1-x64.exe">
-      <LogicalName>GKMD.Resources.USBip-0.9.8.1-x64.exe</LogicalName>
+    <EmbeddedResource Include="Resources/usbip/x64/usbip2_ude.inf;Resources/usbip/x64/usbip2_ude.sys;Resources/usbip/x64/usbip2_ude.cat;Resources/usbip/x64/usbip2_filter.sys">
+      <LogicalName>GKMD.Usbip.x64.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 
