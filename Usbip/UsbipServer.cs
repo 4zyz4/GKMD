@@ -604,24 +604,33 @@ internal sealed class UsbipServer : IDisposable
         /// echoing the transfer buffer length. Wire rules from usbip-win2
         /// 0.9.8.0 wsk_receive.cpp fill_isoc_data (zero-copy reuses
         /// wsk_receive_irp.cpp prepare_wsk_mdl).</summary>
-        public void SendRetSubmitIso(UsbAudioEngine.PendingIso p, ReadOnlySpan<byte> inCompacted, int perPacketActual)
+        public void SendRetSubmitIso(UsbAudioEngine.PendingIso p, ReadOnlySpan<byte> inCompacted, ReadOnlySpan<int> perPacketActuals)
         {
             int n = p.PacketCount;
             int dataLen = p.IsIn ? inCompacted.Length : 0;
             int total = UsbipProtocol.HeaderSize + dataLen + n * UsbipProtocol.IsoDescriptorSize;
+            int actual = p.TransferBufferLength;
+            if (p.IsIn)
+            {
+                actual = 0;
+                for (int i = 0; i < n; i++)
+                    if (i < perPacketActuals.Length) actual += perPacketActuals[i];
+            }
             lock (_sendLock)
             {
                 var buf = TxBuffer(total);
-                int actual = p.IsIn ? perPacketActual * n : p.TransferBufferLength;
                 UsbipProtocol.WriteRetSubmit(buf, p.Seqnum, 0, actual, p.FrameAtCompletion, n, 0);
                 if (dataLen > 0) inCompacted.CopyTo(buf.AsSpan(UsbipProtocol.HeaderSize));
                 int d = UsbipProtocol.HeaderSize + dataLen;
                 for (int i = 0; i < n; i++)
                 {
+                    uint packetActual = p.IsIn
+                        ? (uint)(i < perPacketActuals.Length ? perPacketActuals[i] : 0)
+                        : p.Packets[i].Length;
                     UsbipProtocol.WriteIsoDescriptor(buf.AsSpan(d + i * UsbipProtocol.IsoDescriptorSize),
                         offset: p.Packets[i].Offset,
                         length: p.Packets[i].Length,
-                        actualLength: p.IsIn ? (uint)perPacketActual : p.Packets[i].Length,
+                        actualLength: packetActual,
                         status: 0);
                 }
                 SendLocked(buf.AsSpan(0, total));

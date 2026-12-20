@@ -1,5 +1,82 @@
 # Release notes
 
+## Unreleased — Pure-audio UAC1 USB devices
+
+**English** | [简体中文](#unreleased--纯音频-uac1-usb-设备)
+
+GKMD can now build and deploy pure-audio USB devices (no HID function) with
+configurable channel count, sample rate, bit depth, channel roles, bus speed and
+UAC1 Feature Units.
+
+### Highlights
+
+- **Audio profile builder** — `GKProfileBuilder.AudioOutput(...)` and
+  `AudioInput(...)` add playback and/or capture streams to a profile and turn it
+  into a pure-audio USB device; they cannot be combined with a HID report
+  descriptor. `GKAudioStreamOptions` configures `.Channels(1–255)`,
+  `.SampleRate(Hz)` (up to 24-bit rates), `.Bits(8/16/24/32)`, `.Roles(...)`,
+  `.ChannelConfig(...)`, `.Controls(false)`, `.Mute(...)` and
+  `.Volume(minRaw, maxRaw, resolutionRaw, currentRaw)`. Shortcut overloads accept
+  `(channels, sampleRateHz, bitsPerSample, controls)`. `.AudioBusSpeed("high" | "full")`
+  and `.AudioPower(mA, selfPowered)` select the endpoint interval and bus power;
+  `SerialNumberString(...)` sets the serial string, and `FromProfile(...)`
+  round-trips audio options.
+- **Generated UAC1 descriptors** — a new UAC1 descriptor builder emits the
+  18-byte device descriptor, Audio Control interface with terminals and optional
+  Feature Units, Audio Streaming interfaces (alt 0 zero bandwidth / alt 1 Type I
+  PCM format plus isochronous endpoint), matching structured routing spec and
+  validation through `UsbDescriptorSet`. Formats needing more than 1023 bytes per
+  1 ms isochronous transaction are rejected at `Build()`.
+- **Audio engine** — capture pacing supports non-integral-kHz rates (such as
+  44.1 kHz) with a fractional accumulator distributing whole frames per 1 ms
+  packet and reporting per-packet actual lengths in `RET_SUBMIT`; endpoint
+  `SAMPLING_FREQ` reads return the configured stream rate instead of a
+  hard-coded 48 kHz; pure-audio devices with no interrupt-IN endpoint do not
+  start the shared-memory input pump.
+
+### Build / verify
+
+`dotnet build -c Release` for both `net10.0-windows` and `net10.0` completes with
+0 warnings and 0 errors. A smoke run validated descriptor generation and
+`UsbDescriptorSet` parsing, full-speed/high-speed endpoint parameters,
+`FromProfile` round-trips, UAC Feature Unit get/set behavior, capture packet
+pacing at 44.1 kHz, and output frame delivery.
+
+## Unreleased — 纯音频 UAC1 USB 设备
+
+GKMD 现在可以构造并部署纯音频 USB 设备（无 HID 功能），支持自定义声道数、
+采样率、位深、声道角色、总线速度以及 UAC1 Feature Unit。
+
+### 主要改动
+
+- **音频 profile 构建器** —— `GKProfileBuilder.AudioOutput(...)` 与
+  `AudioInput(...)` 为 profile 添加播放和/或采集流，并将其变为纯音频 USB
+  设备；不能与 HID 报告描述符同时使用。`GKAudioStreamOptions` 支持
+  `.Channels(1–255)`、`.SampleRate(Hz)`（最高 24 位采样率）、
+  `.Bits(8/16/24/32)`、`.Roles(...)`、`.ChannelConfig(...)`、
+  `.Controls(false)`、`.Mute(...)` 与
+  `.Volume(minRaw, maxRaw, resolutionRaw, currentRaw)`。快捷重载接受
+  `(channels, sampleRateHz, bitsPerSample, controls)`。
+  `.AudioBusSpeed("high" | "full")` 与 `.AudioPower(mA, selfPowered)` 选择端点
+  间隔与总线供电；`SerialNumberString(...)` 设置序列号字符串，`FromProfile(...)`
+  往返保留音频配置。
+- **生成的 UAC1 描述符** —— 新增 UAC1 描述符生成器，输出 18 字节设备描述符、
+  含终端与可选 Feature Unit 的 Audio Control 接口、Audio Streaming 接口
+  （alt 0 零带宽 / alt 1 Type I PCM 格式加等时端点）、匹配的结构化路由配置，
+  并通过 `UsbDescriptorSet` 校验。单个 1 ms 等时事务超过 1023 字节的格式会在
+  `Build()` 时被拒绝。
+- **音频引擎** —— 采集节拍支持非整千采样率（如 44.1 kHz），通过分数累加器在
+  每个 1 ms 包中分配整数帧，并在 `RET_SUBMIT` 中逐包上报实际长度；端点
+  `SAMPLING_FREQ` 读取返回配置的流采样率，而不是硬编码的 48 kHz；没有中断 IN
+  端点的纯音频设备不会启动共享内存输入泵。
+
+### 构建 / 验证
+
+`net10.0-windows` 与 `net10.0` 两个 TFM 的 `dotnet build -c Release` 均为
+0 warning / 0 error。冒烟测试验证了描述符生成与 `UsbDescriptorSet` 解析、
+全速/高速端点参数、`FromProfile` 往返、UAC Feature Unit 读写、44.1 kHz 采集
+包节拍以及输出帧投递。
+
 ## v4.12.0 — 2026-12-05 — In-box usbip-win2 driver, root-hub filter, and transport management API
 
 **English** | [简体中文](#v4120--2026-12-05--内嵌-usbip-win2-驱动root-hub-filter-与传输管理-api)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using GKMD.Internal;
 
 namespace GKMD;
@@ -57,6 +58,12 @@ public sealed class GKProfileBuilder
     private Internal.TouchSpec? _touch;
     private Internal.PenSpec? _pen;
     private System.Collections.Generic.List<Internal.FeatureAnswerSpec>? _featureAnswers;
+    private string? _serialNumberString;
+    private GKAudioStreamOptions? _audioOutput;
+    private GKAudioStreamOptions? _audioInput;
+    private string _audioBusSpeed = "high";
+    private bool _audioSelfPowered;
+    private int _audioMaxPowerMilliamps = 100;
 
     /// <summary>Set the profile ID slug (must be unique if registered with a context).</summary>
     public GKProfileBuilder Id(string id) { _id = id; return this; }
@@ -78,6 +85,9 @@ public sealed class GKProfileBuilder
 
     /// <summary>Set the manufacturer string reported to the OS.</summary>
     public GKProfileBuilder ManufacturerString(string s) { _manufacturerString = s; return this; }
+
+    /// <summary>Set the serial-number string reported to the OS.</summary>
+    public GKProfileBuilder SerialNumberString(string? s) { _serialNumberString = s; return this; }
 
     /// <summary>Set the controller type: "gamepad", "wheel", "joystick", "hotas",
     /// "flightstick", "pedals", "arcadestick", "other".</summary>
@@ -106,6 +116,56 @@ public sealed class GKProfileBuilder
     public GKProfileBuilder DescriptorHex(string hex)
     {
         _descriptorHex = hex;
+        return this;
+    }
+
+    /// <summary>Add a UAC1 playback (host-to-device) streaming interface.
+    /// Calling this or <see cref="AudioInput(Action{GKAudioStreamOptions}?)"/>
+    /// turns the profile into a pure-audio USB device: the USB configuration
+    /// (Audio Control topology plus Audio Streaming interfaces and their
+    /// isochronous endpoints) is generated from the configured formats and
+    /// no HID descriptor is required.</summary>
+    public GKProfileBuilder AudioOutput(Action<GKAudioStreamOptions>? configure = null)
+    {
+        var options = new GKAudioStreamOptions(isInput: false);
+        configure?.Invoke(options);
+        _audioOutput = options;
+        return this;
+    }
+
+    /// <summary>Add a playback stream with the common format options in one call (defaults: 48 kHz, 16-bit).</summary>
+    public GKProfileBuilder AudioOutput(int channels, int sampleRateHz = 48000, int bitsPerSample = 16, bool controls = true)
+        => AudioOutput(o => o.Channels(channels).SampleRate(sampleRateHz).Bits(bitsPerSample).Controls(controls));
+
+    /// <summary>Add a UAC1 capture (microphone, device-to-host) streaming
+    /// interface. Calling this or <see cref="AudioOutput(Action{GKAudioStreamOptions}?)"/>
+    /// turns the profile into a pure-audio USB device.</summary>
+    public GKProfileBuilder AudioInput(Action<GKAudioStreamOptions>? configure = null)
+    {
+        var options = new GKAudioStreamOptions(isInput: true);
+        configure?.Invoke(options);
+        _audioInput = options;
+        return this;
+    }
+
+    /// <summary>Add a capture stream with the common format options in one call (defaults: 48 kHz, 16-bit).</summary>
+    public GKProfileBuilder AudioInput(int channels, int sampleRateHz = 48000, int bitsPerSample = 16, bool controls = true)
+        => AudioInput(o => o.Channels(channels).SampleRate(sampleRateHz).Bits(bitsPerSample).Controls(controls));
+
+    /// <summary>Bus speed the audio device enumerates at: <c>"high"</c>
+    /// (default, 1 ms isochronous interval encoded as bInterval 4) or
+    /// <c>"full"</c> (bInterval 1).</summary>
+    public GKProfileBuilder AudioBusSpeed(string busSpeed) { _audioBusSpeed = busSpeed; return this; }
+
+    /// <summary>Bus power advertised by the generated audio configuration.
+    /// Defaults to a bus-powered 100 mA device.</summary>
+    public GKProfileBuilder AudioPower(int maxPowerMilliamps = 100, bool selfPowered = false)
+    {
+        if (maxPowerMilliamps < 0 || maxPowerMilliamps > 500)
+            throw new ArgumentOutOfRangeException(nameof(maxPowerMilliamps), maxPowerMilliamps,
+                "USB bus power must be between 0 and 500 mA.");
+        _audioMaxPowerMilliamps = maxPowerMilliamps;
+        _audioSelfPowered = selfPowered;
         return this;
     }
 
@@ -184,7 +244,59 @@ public sealed class GKProfileBuilder
         _touch = source.Inner.Touch;
         _pen = source.Inner.Pen;
         _featureAnswers = source.Inner.FeatureAnswers;
+        _serialNumberString = source.Inner.SerialNumberString;
+        _audioOutput = null;
+        _audioInput = null;
+        if (source.Inner.UsbConfiguration is { } usb && string.IsNullOrEmpty(source.DescriptorHex))
+        {
+            _audioBusSpeed = usb.BusSpeed;
+            _audioSelfPowered = (usb.Attributes & 0xC0) == 0xC0;
+            _audioMaxPowerMilliamps = usb.MaxPowerMilliamps;
+            foreach (var iface in usb.Interfaces)
+            {
+                if (iface.Function == "audioStreamingOut")
+                    _audioOutput = AudioOptionsFromSpec(iface, usb, isInput: false);
+                else if (iface.Function == "audioStreamingIn")
+                    _audioInput = AudioOptionsFromSpec(iface, usb, isInput: true);
+            }
+        }
         return this;
+    }
+
+    private static GKAudioStreamOptions? AudioOptionsFromSpec(
+        UsbInterfaceSpec iface, UsbConfigurationSpec usb, bool isInput)
+    {
+        UsbAudioStreamSpec? stream = null;
+        foreach (var alt in iface.AltSettings)
+            if (alt.AudioStream != null) stream = alt.AudioStream;
+        if (stream == null) return null;
+
+        var options = new GKAudioStreamOptions(isInput)
+            .Channels(stream.Channels)
+            .SampleRate(stream.SampleRateHz)
+            .Bits(stream.BitsPerSample)
+            .ChannelConfig((ushort)stream.ChannelConfig);
+        if (stream.ChannelRoles.Count > 0)
+            options.Roles(stream.ChannelRoles.ToArray());
+
+        UsbAudioControlSpec? control = null;
+        var fn = isInput ? "microphone" : "speaker";
+        if (usb.AudioControls != null)
+        {
+            foreach (var ctl in usb.AudioControls)
+                if (ctl.Function == fn) { control = ctl; break; }
+        }
+        if (control == null)
+        {
+            options.Controls(false);
+        }
+        else
+        {
+            options.Controls(true)
+                .Mute(control.MuteCur != 0)
+                .Volume(control.VolumeMinRaw, control.VolumeMaxRaw, control.VolumeResRaw, control.VolumeCurRaw);
+        }
+        return options;
     }
 
     /// <summary>Build the <see cref="GKProfile"/>. The returned profile can be
@@ -207,6 +319,7 @@ public sealed class GKProfileBuilder
             Connection = _connection,
             DriverMode = _driverMode,
             TriggerMode = _triggerMode,
+            SerialNumberString = _serialNumberString,
             Descriptor = _descriptorHex,
             InputReportSize = _inputReportSize,
             DeviceDescription = _deviceDescription,
@@ -218,6 +331,16 @@ public sealed class GKProfileBuilder
             Pen = _pen,
             FeatureAnswers = _featureAnswers,
         };
+
+        if (_audioOutput != null || _audioInput != null)
+        {
+            if (!string.IsNullOrEmpty(_descriptorHex))
+                throw new InvalidOperationException(
+                    "Audio device profiles are pure-audio: do not combine AudioOutput/AudioInput with a HID report descriptor.");
+            inner.UsbConfiguration = Internal.UsbAudioDescriptorBuilder.Build(
+                _vid, _pid, _productString, _manufacturerString, _serialNumberString,
+                _audioOutput, _audioInput, _audioBusSpeed, _audioSelfPowered, _audioMaxPowerMilliamps);
+        }
 
         return new GKProfile(inner);
     }

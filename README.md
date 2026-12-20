@@ -87,8 +87,39 @@ GKMD **is modified from [hifihedgehog/HIDMaestro](https://github.com/hifihedgeho
 | Code-defined profile registry | `StaticProfileRegistry.cs` | Built-in personas are ordinary C# and carry no JSON or reflection dependency |
 | Code-side Sony handlers | `Usbip/SonyTestCommandHandler.cs`, `Usbip/UsbipEmulatedDevice.cs` | DualSense test commands (torch/telemetry, Type2 tracability, BT MAC/patch, battery voltage) and DualShock 4 `0x20` / `0x81` feature reports (`0x03030301` challenge response) |
 | High-resolution wheel | `UsbConfigurationSpec.ResolutionMultiplier` | Answers `GET/SET_REPORT(Feature, 0)` and enumerates at high resolution |
+| Pure-audio USB device (UAC1) | `GKAudioStreamOptions.cs`, `UsbAudioDescriptorBuilder.cs`, `GKProfileBuilder.cs`, `Usbip/UsbAudioEngine.cs`, `Usbip/UsbipEmulatedDevice.cs` | `AudioOutput()` / `AudioInput()` generate the full UAC1 Audio Control topology, Audio Streaming interfaces, Type I PCM format and isochronous endpoints (no HID descriptor required), with configurable channel count, sample rate, bit depth, channel roles, Feature Unit mute/volume and bus speed/power; non-integral-kHz rates distribute whole frames per packet with a fractional accumulator and endpoint `SAMPLING_FREQ` requests return the configured rate |
 | NativeAOT / C ABI | `GKMD.csproj`, `Native/GKMDNative.cs`, `Native/gkmd.h` | `PublishAot=true`; every artifact is a native shared library exporting `gkmd_*`; only the reflection-based layout JSON path is locally suppressed |
 | GKME integration | `GKME.csproj` | GKME compiles the GKMD sources into its own AOT image; the released artifact is a native C ABI library |
+
+#### Pure-audio USB devices (UAC1)
+
+`GKProfileBuilder.AudioOutput(...)` and `AudioInput(...)` turn a profile into a pure-audio USB device: they generate the device descriptor, an Audio Control interface (topology, terminals and optional Feature Units) and, per configured direction, an Audio Streaming interface (alt 0 zero bandwidth / alt 1 isochronous endpoint). No HID report descriptor is required, and the builder rejects combining them with `.Descriptor(...)`. `GKAudioStreamOptions` supports `.Channels(1-255)`, `.SampleRate(...)`, `.Bits(8/16/24/32)`, `.Roles(...)`, `.ChannelConfig(...)`, `.Controls(false)`, `.Mute(...)` and `.Volume(minRaw, maxRaw, resolutionRaw, currentRaw)`; `.AudioBusSpeed("high" | "full")` (default `"high"`) and `.AudioPower(mA, selfPowered)` control the endpoint `bInterval` and configuration attributes. Shortcut overloads such as `.AudioOutput(channels, sampleRateHz, bitsPerSample, controls)` are also available. A format that needs more than 1023 bytes per 1 ms isochronous transaction is rejected at `Build()`.
+
+```csharp
+var audio = new GKProfileBuilder()
+    .Id("my-usb-dac")
+    .Name("My USB DAC")
+    .Vid(0x1234)
+    .Pid(0x5678)
+    .ProductString("GK USB Audio")
+    .ManufacturerString("GK Labs")
+    .SerialNumberString("GK-AUDIO-0001")
+    .AudioOutput(o => o.Channels(4).SampleRate(48000).Bits(16)
+        .Roles("speakerLeft", "speakerRight", "hapticLeft", "hapticRight")
+        .Volume(-25600, 0, 256, 0))
+    .AudioInput(o => o.Channels(2).SampleRate(44100).Bits(16).Mute(false))
+    .AudioBusSpeed("high")   // or "full"
+    .AudioPower(100)         // defaults to 100 mA bus-powered
+    .Build();
+
+using var ctx = new GKContext();
+using var ctrl = ctx.CreateController(audio);
+
+ctrl.UsbAudio!.Output.FramesReceived += (_, pcm) => { /* interleaved PCM */ };
+ctrl.UsbAudio.Microphone.Submit(micPcm);
+```
+
+A pure-audio profile has no HID descriptor (`IsDeployable == false`) but carries a `UsbConfiguration`, so `GKContext.CreateController` / `CreateControllerAt` deploy it; `FromProfile(...)` round-trips its audio formats, channel roles and Feature Unit state. `GKController.UsbAudio` is non-null on a pure-audio profile: `Output` exposes channels, sample rate, bit depth and `FramesReceived`, while `Microphone` accepts PCM through `Submit(...)`. For a sample rate that is not a whole number of samples per millisecond (such as 44.1 kHz), IN isochronous packets distribute whole frames with a fractional accumulator (44/45 frames) and report each packet's actual length in the URB. A pure-audio device with no interrupt-IN endpoint does not start the shared-memory input pump.
 
 ### 4. Upstream work GKMD has not adopted (1.6.0 → 2.4.2)
 
@@ -169,17 +200,20 @@ These are the changes GKMD made to the 1.5.1 files. Upstream 2.4.2 has since rew
 | `Usbip/UsbipDriverInstaller.HostController.cs` | New: stages the signed `usbip2_ude` inf/sys/cat into an administrators-only `%ProgramData%\GKMD\usbip\<version>-<arch>` directory, verifies each hash, enumerates existing `ROOT\USB` controllers, registers `ROOT\USBIP_WIN2\UDE` with SetupDi, forces the package on it with `UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE)`, and finishes an interrupted install; a `Global\GKMD-USBIP-INSTALL` mutex serialises it machine-wide |
 | `Usbip/UsbipDriverInstaller.HubFilter.cs` | New: writes `usbip2_filter.sys` to `%SystemRoot%\System32\drivers\GKMDUsbipFilter_<hash8>.sys`, creates the on-demand kernel service `GKMDUsbipFilter`, lists it only in GKMD's own root hub's `UpperFilters`, and restarts that hub only while it is empty; a `Global\GKMD-USBIP-HUBRESTART` gate is shared with `VhciClient.Attach`, and a filter that fails to start is unlisted and noted so it is not retried until the next pin |
 | `VhciClient.cs` | Speaks **three vHCI layouts** and probes for the installed one: 0.9.8.1 (`plugin_hardware` 1124, stop 1108, row 1132, `location_hash` after `port`), 0.9.8.0 (1120 / 1104 / 1128) and 0.9.7.x (1100 / 1104 / 1108, no `wsk_events`); `Attach` adds a `UsbipReceiveMode` parameter; `Detach` normalizes ≤0 to `PORT_ALL(-1)`; adds `WaitForPortDetached`, `DetachLocation`, `FindLocation`, `SamePort`, `WaitForLocationDetached`, batched `StopAttachAttempts`, `IsCurrentAbi`, `InstalledLayout`, `UsbipReceiveMode` |
-| `UsbipServer.cs` | `Unregister` adds identity validation (prevents an old device from mistakenly deleting a new one); adds host-controller-only import admission, handshake deadline and cap, GKMD's own port range with an OS-assigned fallback, re-attach cancellation for an unknown bus id, claim cleanup on a failed reply, and an import that ends when its device is disposed |
+| `UsbipServer.cs` | `Unregister` adds identity validation (prevents an old device from mistakenly deleting a new one); adds host-controller-only import admission, handshake deadline and cap, GKMD's own port range with an OS-assigned fallback, re-attach cancellation for an unknown bus id, claim cleanup on a failed reply, and an import that ends when its device is disposed; isochronous IN `RET_SUBMIT` takes and reports per-packet actual lengths plus the summed `actual_length` |
 | `Usbip/TcpConnectionOwner.cs` | New: maps an accepted loopback connection to its owning PID through `GetExtendedTcpTable`, so only the kernel WSK connection (System, PID 4) may import |
-| `UsbipEmulatedDevice.cs` | Adds the GIP / Switch input pump branches, vendor-class opaque reporting, `vendorRequests`, Resolution Multiplier, DS4 0x20/0x81, DualSense test commands; only answers `InputEndpoint`; `Audio` is nullable; reconnect/reset cleanup; GIP error logging; DualShock 4 0x01 offsets and 0x05 calibration from upstream 1.10.0; passes the interface / alternate setting to the audio engine; `IsDisposed` / claim checks, an idempotent `Dispose` that wakes the input pump, and a STALL for an input report ID the descriptor does not declare |
+| `UsbipEmulatedDevice.cs` | Adds the GIP / Switch input pump branches, vendor-class opaque reporting, `vendorRequests`, Resolution Multiplier, DS4 0x20/0x81, DualSense test commands; only answers `InputEndpoint`; `Audio` is nullable; reconnect/reset cleanup; GIP error logging; DualShock 4 0x01 offsets and 0x05 calibration from upstream 1.10.0; passes the interface / alternate setting to the audio engine; `IsDisposed` / claim checks, an idempotent `Dispose` that wakes the input pump, and a STALL for an input report ID the descriptor does not declare; endpoint `SAMPLING_FREQ` answers the configured sample rate instead of a hard-coded 48 kHz; a pure-audio device with no interrupt-IN endpoint starts no shared-memory input pump |
 | `Usbip/GipResponder.cs` | Xbox One now builds a 230-byte metadata blob from the real 214-byte gamepad metadata by appending the PC security opt-out as a fourth interface (keeping `INavigationController`) and recomputing the device / total / client-command offsets; Xbox One `InputReportSize` corrected from 18 to 14. The previous 182-byte sample metadata made `xboxgip` bugcheck on create |
-| `Usbip/UsbAudioEngine.cs` | Version semantics follow 0.9.8.x; `DeviceOrchestrator.LogDiag` → `Debug.WriteLine`; infers stream state from isochronous traffic when an older filter never forwards `SET_INTERFACE` (upstream 1.10.0 fix); uses bmRequestType 0x80 for the 0.9.8.1 filter; control and stream changes run on a dedicated event thread in host order, and handler exceptions are dropped |
+| `Usbip/UsbAudioEngine.cs` | Version semantics follow 0.9.8.x; `DeviceOrchestrator.LogDiag` → `Debug.WriteLine`; infers stream state from isochronous traffic when an older filter never forwards `SET_INTERFACE` (upstream 1.10.0 fix); uses bmRequestType 0x80 for the 0.9.8.1 filter; control and stream changes run on a dedicated event thread in host order, and handler exceptions are dropped; capture pacing allocates whole frames per 1 ms packet with a fractional accumulator and per-packet actual lengths (supporting 44.1 kHz and other non-integral-kHz rates); serves the configured sample rate per endpoint address for `SAMPLING_FREQ` requests |
+| `GKAudioStreamOptions.cs` | New: public options for one audio direction (channel count 1–255, sample rate, 8/16/24/32-bit depth, `wChannelConfig`, channel roles, UAC1 Feature Unit enable/mute/volume raw values) |
+| `UsbAudioDescriptorBuilder.cs` | New: builds the pure-audio UAC1 device descriptor, Audio Control topology and Feature Units, Audio Streaming interfaces / Type I format / isochronous endpoints and structured `UsbConfigurationSpec` from the `AudioOutput` / `AudioInput` options; rejects a format needing more than 1023 bytes per 1 ms transaction |
 | `GKProfile.cs` | Removes `Backend` / `RequiresUsbipBackend`; `Connection` uses `IsNullOrEmpty` for null checks; docs changed from "profile JSON" to "catalog / built-in" |
 | `GKLayoutLoader.cs` | Adds `IL3050` / `IL2026` suppressions and `System.Diagnostics.CodeAnalysis`, adapting to AOT / trimming |
 | `OemNameOverrideStore.cs` | Adds the `CA1416` (Windows-only) platform compatibility suppression |
 | `GKUsbAudio.cs` | Comment update; adds `!` to `device.Audio` now that it is nullable; raises public audio events per handler, dropping an exception instead of ending the audio thread or connection |
 | `VendorBlobCodec.cs`, `VendorBlobProgram.cs` | DualShock 4 fixes synced from upstream 1.10.0: `uint16-le` sensor timestamp, touch packet counter, battery `fullValue`, cable bit, and exact 8-bit trigger digital bits |
-| `HidReportBuilder.cs`, `HidDescriptorBuilder.cs`, `GKOutputDecodedEventArgs.cs`, `GKOutputEncoder.cs`, `GKProfileBuilder.cs` | Wording / minor null-check syntax only, no functional change |
+| `HidReportBuilder.cs`, `HidDescriptorBuilder.cs`, `GKOutputDecodedEventArgs.cs`, `GKOutputEncoder.cs` | Wording / minor null-check syntax only, no functional change |
+| `GKProfileBuilder.cs` | Adds `SerialNumberString(...)`, `AudioOutput(...)` / `AudioInput(...)` (callback and shortcut overloads), `AudioBusSpeed(...)` and `AudioPower(...)` to build pure-audio UAC1 profiles; rejects combining audio streams with a HID report descriptor; `FromProfile(...)` round-trips the audio stream formats, channel roles, Feature Unit state, bus speed and power |
 | `GKGamepadState.cs`, `GKLayout.cs`, `GKOemNameOverride.cs`, `GKOutputPacket.cs`, `TimeoutScale.cs`, `UsbipProtocol.cs` | **No differences** other than the namespace |
 
 #### Upstream fixes synced (1.5.1 → 1.12.0)
@@ -261,6 +295,7 @@ GKMD/
 ├── GKController.cs             # A single virtual controller
 ├── GKUsbipBackendStatus.cs     # Transport status snapshot + filter state
 ├── GKProfile.cs / GKProfileBuilder.cs / ControllerProfile.cs
+├── GKAudioStreamOptions.cs / UsbAudioDescriptorBuilder.cs # pure-audio UAC1 options and descriptor builder
 ├── HidDescriptorBuilder.cs / HidReportBuilder.cs
 ├── SharedMemoryIO.cs           # In-process block + managed events (no named kernel objects)
 ├── StaticProfileRegistry.cs    # Built-in profiles (constructed in code)

@@ -49,8 +49,9 @@ internal sealed class UsbAudioEngine : IDisposable
     }
 
     /// <summary>An isochronous completion, with the microphone data for an
-    /// IN URB. The memory is valid for the duration of the callback.</summary>
-    internal delegate void IsoCompletion(PendingIso urb, ReadOnlySpan<byte> inData, int perPacketActual);
+    /// IN URB and the actual byte count of each packet. The memory is valid
+    /// for the duration of the callback.</summary>
+    internal delegate void IsoCompletion(PendingIso urb, ReadOnlySpan<byte> inData, ReadOnlySpan<int> perPacketActual);
 
     private readonly object _lock = new();
     private readonly List<PendingIso> _pending = new();
@@ -77,6 +78,7 @@ internal sealed class UsbAudioEngine : IDisposable
     // The pump's microphone buffer, filled at each completion and handed to
     // the completion callback, which sends it before the next pass.
     private byte[] _micOut = Array.Empty<byte>();
+    private int[] _micPacketActuals = Array.Empty<int>();
 
     // Stream cursors, one per direction, in Stopwatch ticks. Zero means
     // "no stream in flight; next URB re-anchors to now".
@@ -104,10 +106,15 @@ internal sealed class UsbAudioEngine : IDisposable
     // whole frames are handed to the host.
     private readonly byte[] _micRing;
     private int _micHead, _micTail; // byte indices; lock-protected
-    private readonly int _micBytesPerInterval;
     private readonly int _micFrameBytes;
+    private readonly int _micSampleRate;  // 0 when there is no capture stream
+    private int _micRateAccumulator;      // fractional samples/ms phase; lock-protected
     private long _micDroppedBytes;  // running total, lock-protected
     private bool _micDropLogged;
+
+    // Sample rate per isochronous endpoint address, for endpoint-recipient
+    // UAC SAMPLING_FREQ control reads.
+    private readonly Dictionary<byte, int> _endpointSampleRates = new();
 
     /// <summary>Raised on the pacing thread when a paced OUT URB completes,
     /// with the interleaved PCM the host sent for that window. The memory
@@ -191,26 +198,33 @@ internal sealed class UsbAudioEngine : IDisposable
         _complete = complete;
 
         var cfg = profile.UsbConfiguration!;
-        int micBytes = 0;
-        int micFrame = 0;
+        int micChannels = 0;
+        int micBits = 0;
+        int micRate = 0;
         foreach (var iface in cfg.Interfaces)
         {
-            if (iface.Function != "audioStreamingIn") continue;
             foreach (var alt in iface.AltSettings)
             {
                 var stream = alt.AudioStream;
                 if (stream == null) continue;
-                // One service interval of capture PCM. Every in-scope rate
-                // is a whole number of samples per millisecond (48k, 32k,
-                // 16k); a future non-integral rate needs packet-size
-                // dithering here, not a bigger divisor.
-                micBytes = stream.SampleRateHz / 1000 * stream.Channels * (stream.BitsPerSample / 8);
-                micFrame = stream.Channels * (stream.BitsPerSample / 8);
+                foreach (var ep in alt.Endpoints)
+                    _endpointSampleRates[ep.Address] = stream.SampleRateHz;
+                if (iface.Function != "audioStreamingIn") continue;
+                // One service interval is one packet in the pacing model.
+                // Keep the capture format for frame-aligned packet pacing;
+                // a rate that is not a whole number of samples per ms is
+                // distributed by the accumulator in CompleteIso.
+                micChannels = stream.Channels;
+                micBits = stream.BitsPerSample;
+                micRate = stream.SampleRateHz;
             }
         }
-        _micBytesPerInterval = micBytes;                  // DualSense: 48 * 2 * 2 = 192
-        _micFrameBytes = Math.Max(1, micFrame);           // DualSense: 2 * 2 = 4
-        _micRing = new byte[Math.Max(1, micBytes) * 256]; // ~256 ms of microphone lead
+        _micSampleRate = micRate > 0 ? micRate : 0;
+        _micFrameBytes = Math.Max(1, micChannels * Math.Max(1, micBits / 8));
+        int maxFramesPerMs = micRate > 0 ? (micRate + 999) / 1000 : 0;
+        int micBytes = maxFramesPerMs * _micFrameBytes;
+        // ~256 ms of microphone lead, rounded up to whole 1 ms windows.
+        _micRing = new byte[Math.Max(1, micBytes) * 256];
 
         foreach (var ctl in cfg.AudioControls ?? new List<UsbAudioControlSpec>())
         {
@@ -355,9 +369,11 @@ internal sealed class UsbAudioEngine : IDisposable
             if (altSetting == 0)
             {
                 // Parking a stream resets its cursor so the next start
-                // re-anchors instead of completing a burst instantly.
+                // re-anchors instead of completing a burst instantly, and
+                // restarts the capture sample clock at phase zero.
                 _outCursor = 0;
                 _inCursor = 0;
+                _micRateAccumulator = 0;
             }
             QueueAltLocked(interfaceNumber, altSetting);
         }
@@ -504,6 +520,11 @@ internal sealed class UsbAudioEngine : IDisposable
     {
         lock (_lock) return _altSetting.TryGetValue(interfaceNumber, out var a) ? a : (byte)0;
     }
+
+    /// <summary>Sample rate for an isochronous endpoint address, for
+    /// endpoint-recipient UAC1 SAMPLING_FREQ reads.</summary>
+    public bool TryGetEndpointSampleRate(byte endpointAddress, out int sampleRateHz)
+        => _endpointSampleRates.TryGetValue(endpointAddress, out sampleRateHz);
 
     // ── Microphone feed (called from the consumer's thread) ──────────────
 
@@ -713,28 +734,52 @@ internal sealed class UsbAudioEngine : IDisposable
         if (p.IsIn)
         {
             // Fill each packet from the microphone ring, compacted per the
-            // protocol. Baseline one service interval per packet; underrun
-            // fills silence so the stream never starves usbaudio.
-            int per = Math.Min(_micBytesPerInterval, p.PacketCount > 0 ? (int)p.Packets[0].Length : _micBytesPerInterval);
-            if (per <= 0) per = _micBytesPerInterval;
-            int length = per * p.PacketCount;
-            if (_micOut.Length < length) _micOut = new byte[length];
-            var data = _micOut.AsSpan(0, length);
+            // protocol. One service interval per packet at the stream's
+            // exact sample rate: whole-frames-per-ms rates give a constant
+            // packet size, non-integral rates distribute the extra frame
+            // across packets with the rate accumulator. Underrun fills
+            // silence so the stream never starves usbaudio.
+            int packets = p.PacketCount;
+            if (_micPacketActuals.Length < packets) _micPacketActuals = new int[packets];
+            var actuals = _micPacketActuals.AsSpan(0, packets);
+            int total = 0;
             lock (_lock)
             {
+                int frameBytes = _micFrameBytes;
                 int buffered = (_micHead - _micTail + _micRing.Length) % _micRing.Length;
-                int want = data.Length;
-                int take = Math.Min(buffered, want);
-                take -= take % _micFrameBytes; // never hand over a partial frame
+                for (int i = 0; i < packets; i++)
+                {
+                    int want = 0;
+                    if (_micSampleRate > 0)
+                    {
+                        int acc = _micRateAccumulator + _micSampleRate;
+                        int frames = acc / 1000;
+                        _micRateAccumulator = acc - frames * 1000;
+                        want = frames * frameBytes;
+                    }
+                    int cap = (int)p.Packets[i].Length;
+                    if (want > cap) want = cap - cap % frameBytes; // never cut a frame
+                    if (want < 0) want = 0;
+                    actuals[i] = want;
+                    total += want;
+                }
+
+                if (_micOut.Length < total) _micOut = new byte[total];
+                var data = _micOut.AsSpan(0, total);
+                int take = Math.Min(buffered, total);
+                take -= take % frameBytes; // never hand over a partial frame
+                int tail = _micTail;
                 for (int i = 0; i < take; i++)
                 {
-                    data[i] = _micRing[_micTail];
-                    _micTail = (_micTail + 1) % _micRing.Length;
+                    data[i] = _micRing[tail];
+                    tail++;
+                    if (tail == _micRing.Length) tail = 0;
                 }
+                _micTail = tail;
                 // Remainder stays zero: silence.
                 data[take..].Clear();
             }
-            _complete(p, data, per);
+            _complete(p, _micOut.AsSpan(0, total), actuals);
         }
         else
         {
@@ -743,7 +788,7 @@ internal sealed class UsbAudioEngine : IDisposable
                 : ReadOnlyMemory<byte>.Empty;
             if (!payload.IsEmpty)
                 AudioEventRaise.Each(OutFrames, payload, nameof(OutFrames));
-            _complete(p, ReadOnlySpan<byte>.Empty, 0);
+            _complete(p, ReadOnlySpan<byte>.Empty, ReadOnlySpan<int>.Empty);
         }
         // Sent: the URB goes back for the next submit.
         lock (_lock) ReturnUrbLocked(p);

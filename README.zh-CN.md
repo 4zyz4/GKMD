@@ -117,8 +117,39 @@ GKMD **修改自 [hifihedgehog/HIDMaestro](https://github.com/hifihedgehog/HIDMa
 | 代码定义的 profile 注册表 | `StaticProfileRegistry.cs` | 内建 persona 就是普通 C# 代码，不依赖 JSON 或反射 |
 | 代码侧 Sony 处理器 | `Usbip/SonyTestCommandHandler.cs`、`Usbip/UsbipEmulatedDevice.cs` | DualSense 测试指令（torch/telemetry、Type2 tracability、BT MAC/patch、电池电压）与 DualShock 4 `0x20` / `0x81` feature report（`0x03030301` challenge response） |
 | 高分辨率滚轮 | `UsbConfigurationSpec.ResolutionMultiplier` | 应答 `GET/SET_REPORT(Feature, 0)`，枚举时默认高分辨率 |
+| 纯音频 USB 设备（UAC1） | `GKAudioStreamOptions.cs`、`UsbAudioDescriptorBuilder.cs`、`GKProfileBuilder.cs`、`Usbip/UsbAudioEngine.cs`、`Usbip/UsbipEmulatedDevice.cs` | `AudioOutput()` / `AudioInput()` 生成完整的 UAC1 Audio Control 拓扑、Audio Streaming 接口、Type I PCM 格式与等时端点（无需 HID 描述符），可自定义声道数、采样率、位深、声道角色、Feature Unit 静音/音量以及总线速度/供电；非整千采样率按分数累加器逐包分配帧数，端点 `SAMPLING_FREQ` 请求返回配置速率 |
 | NativeAOT / C ABI | `GKMD.csproj`、`Native/GKMDNative.cs`、`Native/gkmd.h` | `PublishAot=true`；每个产物都是导出 `gkmd_*` 的 native 共享库；仅对基于反射的 layout JSON 路径做局部抑制 |
 | GKME 集成 | `GKME.csproj` | GKME 把 GKMD 源码编译进自己的 AOT 镜像；发布产物是 native C ABI 库 |
+
+#### 纯音频 USB 设备（UAC1）
+
+`GKProfileBuilder.AudioOutput(...)` 与 `AudioInput(...)` 把一个 profile 构造成纯音频 USB 设备：生成设备描述符、Audio Control 接口（拓扑、终端、可选 Feature Unit）以及每个方向的 Audio Streaming 接口（alt 0 零带宽 / alt 1 等时端点），不需要 HID 报告描述符，也不能与 `.Descriptor(...)` 同时使用。`GKAudioStreamOptions` 支持 `.Channels(1-255)`、`.SampleRate(...)`、`.Bits(8/16/24/32)`、`.Roles(...)`、`.ChannelConfig(...)`、`.Controls(false)`、`.Mute(...)` 和 `.Volume(minRaw, maxRaw, resolutionRaw, currentRaw)`；`.AudioBusSpeed("high" | "full")`（默认 `"high"`）与 `.AudioPower(mA, selfPowered)` 控制端点 `bInterval` 和配置属性。另有快捷重载 `.AudioOutput(channels, sampleRateHz, bitsPerSample, controls)`。单个 1 ms 等时事务超过 1023 字节的格式会在 `Build()` 时被拒绝。
+
+```csharp
+var audio = new GKProfileBuilder()
+    .Id("my-usb-dac")
+    .Name("My USB DAC")
+    .Vid(0x1234)
+    .Pid(0x5678)
+    .ProductString("GK USB Audio")
+    .ManufacturerString("GK Labs")
+    .SerialNumberString("GK-AUDIO-0001")
+    .AudioOutput(o => o.Channels(4).SampleRate(48000).Bits(16)
+        .Roles("speakerLeft", "speakerRight", "hapticLeft", "hapticRight")
+        .Volume(-25600, 0, 256, 0))
+    .AudioInput(o => o.Channels(2).SampleRate(44100).Bits(16).Mute(false))
+    .AudioBusSpeed("high")   // 或 "full"
+    .AudioPower(100)         // 默认 100 mA bus-powered
+    .Build();
+
+using var ctx = new GKContext();
+using var ctrl = ctx.CreateController(audio);
+
+ctrl.UsbAudio!.Output.FramesReceived += (_, pcm) => { /* 交错 PCM */ };
+ctrl.UsbAudio.Microphone.Submit(micPcm);
+```
+
+纯音频 profile 没有 HID 描述符（`IsDeployable == false`），但携带 `UsbConfiguration`，因此可以通过 `GKContext.CreateController` / `CreateControllerAt` 部署；`FromProfile(...)` 会往返保留音频格式、声道角色与 Feature Unit 状态。`GKController.UsbAudio` 在纯音频 profile 上非空：`Output` 暴露声道数、采样率、位深与 `FramesReceived`，`Microphone` 通过 `Submit(...)` 提供 PCM。采样率不是 1000 的整数倍（如 44.1 kHz）时，IN 等时包按分数累加器在 44/45 帧之间分配，并在 URB 的逐包实际长度中分别上报；没有中断 IN 端点的纯音频设备不会启动共享内存输入泵。
 
 ### 4. GKMD 未采用的上游工作（1.6.0 → 2.4.2）
 
@@ -199,17 +230,20 @@ GKMD 仍然保留仅探测策略、从内嵌签名包直接安装 host controlle
 | `Usbip/UsbipDriverInstaller.HostController.cs` | 新增：把签名 `usbip2_ude` inf/sys/cat 暂存到仅管理员可写的 `%ProgramData%\GKMD\usbip\<version>-<arch>`，逐个校验哈希；枚举现有 `ROOT\USB` 控制器；用 SetupDi 注册 `ROOT\USBIP_WIN2\UDE`；用 `UpdateDriverForPlugAndPlayDevices(INSTALLFLAG_FORCE)` 安装；并补完被中断的安装。`Global\GKMD-USBIP-INSTALL` 互斥锁在全机范围串行化该过程 |
 | `Usbip/UsbipDriverInstaller.HubFilter.cs` | 新增：把 `usbip2_filter.sys` 写到 `%SystemRoot%\System32\drivers\GKMDUsbipFilter_<hash8>.sys`，创建按需启动的内核服务 `GKMDUsbipFilter`，只写进 GKMD 自己 root hub 的 `UpperFilters`，并仅在 hub 为空时重启它；`Global\GKMD-USBIP-HUBRESTART` 门与 `VhciClient.Attach` 共享；加载失败的 filter 会从列表中移除并记录，当前 pin 不再重试 |
 | `VhciClient.cs` | 支持**三套 vHCI 布局**并探测已安装驱动的那一套：0.9.8.1（`plugin_hardware` 1124、stop 1108、行 1132，`port` 后新增 `location_hash`）、0.9.8.0（1120 / 1104 / 1128）、0.9.7.x（1100 / 1104 / 1108，无 `wsk_events`）；`Attach` 新增 `UsbipReceiveMode` 参数；`Detach` 将 ≤0 归一化为 `PORT_ALL(-1)`；新增 `WaitForPortDetached`、`DetachLocation`、`FindLocation`、`SamePort`、`WaitForLocationDetached`、批量 `StopAttachAttempts`、`IsCurrentAbi`、`InstalledLayout`、`UsbipReceiveMode` |
-| `UsbipServer.cs` | `Unregister` 增加身份校验（防止旧设备误删新设备）；新增仅接受 host controller 的导入、握手超时与并发上限、GKMD 独立端口段与 OS 分配回退、未知 bus id 的 re-attach 取消、应答失败时的 claim 清理，以及设备 Dispose 后结束 import |
+| `UsbipServer.cs` | `Unregister` 增加身份校验（防止旧设备误删新设备）；新增仅接受 host controller 的导入、握手超时与并发上限、GKMD 独立端口段与 OS 分配回退、未知 bus id 的 re-attach 取消、应答失败时的 claim 清理，以及设备 Dispose 后结束 import；等时 IN 的 `RET_SUBMIT` 接收并上报逐包实际长度与总 `actual_length` |
 | `Usbip/TcpConnectionOwner.cs` | 新增：通过 `GetExtendedTcpTable` 把已接受的 loopback 连接映射到所属 PID，只有内核 WSK 连接（System，PID 4）可以导入 |
-| `UsbipEmulatedDevice.cs` | 新增 GIP / Switch 两条 input pump 分支、厂商类不透明上报、`vendorRequests`、Resolution Multiplier、DS4 0x20/0x81、DualSense 测试指令；仅应答 `InputEndpoint`；`Audio` 可空；重连/重置清理；GIP 错误日志；同步上游 1.10.0 的 DualShock 4 `0x01` 偏移与 `0x05` 校准；把接口 / alt setting 传给音频引擎；新增 `IsDisposed` / claim 检查、会唤醒输入泵的幂等 `Dispose`，以及描述符未声明 input report ID 时的 STALL |
+| `UsbipEmulatedDevice.cs` | 新增 GIP / Switch 两条 input pump 分支、厂商类不透明上报、`vendorRequests`、Resolution Multiplier、DS4 0x20/0x81、DualSense 测试指令；仅应答 `InputEndpoint`；`Audio` 可空；重连/重置清理；GIP 错误日志；同步上游 1.10.0 的 DualShock 4 `0x01` 偏移与 `0x05` 校准；把接口 / alt setting 传给音频引擎；新增 `IsDisposed` / claim 检查、会唤醒输入泵的幂等 `Dispose`，以及描述符未声明 input report ID 时的 STALL；端点 `SAMPLING_FREQ` 应答读取配置采样率而非硬编码 48 kHz；没有中断 IN 端点的纯音频设备不启动共享内存输入泵 |
 | `Usbip/GipResponder.cs` | Xbox One 以真实手柄的 214 字节 gamepad 元数据为基础，把 PC security opt-out 追加为第 4 个 interface（保留 `INavigationController`），重算 device / total / client-command 偏移后形成 230 字节 blob；Xbox One 的 `InputReportSize` 从 18 修正为 14。此前的 182 字节示例元数据会让 `xboxgip` 在创建设备时 bugcheck |
-| `Usbip/UsbAudioEngine.cs` | 版本语义跟随 0.9.8.x；`DeviceOrchestrator.LogDiag` → `Debug.WriteLine`；旧 filter 不转发 `SET_INTERFACE` 时，根据等时传输推断流的开启/关闭（上游 1.10.0 修复）；针对 0.9.8.1 filter 使用 bmRequestType 0x80；control 与 stream 变化在专用 event thread 上按主机顺序触发，handler 异常会被丢弃 |
+| `Usbip/UsbAudioEngine.cs` | 版本语义跟随 0.9.8.x；`DeviceOrchestrator.LogDiag` → `Debug.WriteLine`；旧 filter 不转发 `SET_INTERFACE` 时，根据等时传输推断流的开启/关闭（上游 1.10.0 修复）；针对 0.9.8.1 filter 使用 bmRequestType 0x80；control 与 stream 变化在专用 event thread 上按主机顺序触发，handler 异常会被丢弃；采集侧按精确采样率与分数累加器分配每 1 ms 包的帧数与逐包实际长度（支持 44.1 kHz 等非整千采样率）；按端点地址向 `SAMPLING_FREQ` 请求提供配置采样率 |
+| `GKAudioStreamOptions.cs` | 新增：单个音频方向的公开配置项（声道数 1–255、采样率、8/16/24/32 位位深、`wChannelConfig`、声道角色、UAC1 Feature Unit 开关/静音/音量原始值） |
+| `UsbAudioDescriptorBuilder.cs` | 新增：从 `AudioOutput` / `AudioInput` 选项生成纯音频 UAC1 设备描述符、Audio Control 拓扑与 Feature Unit、Audio Streaming 接口 / Type I 格式 / 等时端点，以及结构化 `UsbConfigurationSpec`；单个 1 ms 事务超过 1023 字节时抛出异常 |
 | `GKProfile.cs` | 删除 `Backend` / `RequiresUsbipBackend`；`Connection` 改用 `IsNullOrEmpty` 判空；文档由「profile JSON」改为「catalog / 内建」 |
 | `GKLayoutLoader.cs` | 增加 `IL3050` / `IL2026` 抑制与 `System.Diagnostics.CodeAnalysis`，适配 AOT / 裁剪 |
 | `OemNameOverrideStore.cs` | 增加 `CA1416`（仅 Windows）平台兼容抑制 |
 | `GKUsbAudio.cs` | 注释更新；`device.Audio` 改为可空后加 `!`；公开音频事件按 handler 逐个触发，异常被丢弃而不是结束音频线程或连接 |
 | `VendorBlobCodec.cs`、`VendorBlobProgram.cs` | 同步上游 1.10.0 的 DualShock 4 修复：`uint16-le` 传感器时间戳、触摸包计数器、电量 `fullValue`、cable 位，以及按 8 位触发值判定 `LT_DIGITAL` / `RT_DIGITAL` |
-| `HidReportBuilder.cs`、`HidDescriptorBuilder.cs`、`GKOutputDecodedEventArgs.cs`、`GKOutputEncoder.cs`、`GKProfileBuilder.cs` | 仅措辞/微小空判断语法，无功能变化 |
+| `HidReportBuilder.cs`、`HidDescriptorBuilder.cs`、`GKOutputDecodedEventArgs.cs`、`GKOutputEncoder.cs` | 仅措辞/微小空判断语法，无功能变化 |
+| `GKProfileBuilder.cs` | 新增 `SerialNumberString(...)`、`AudioOutput(...)` / `AudioInput(...)`（回调与快捷重载）、`AudioBusSpeed(...)` 和 `AudioPower(...)`，用于构造纯音频 UAC1 profile；禁止与 HID 报告描述符同时使用；`FromProfile(...)` 往返保留音频流格式、声道角色、Feature Unit 状态、总线速度与供电 |
 | `GKGamepadState.cs`、`GKLayout.cs`、`GKOemNameOverride.cs`、`GKOutputPacket.cs`、`TimeoutScale.cs`、`UsbipProtocol.cs` | 除命名空间外**无差异** |
 
 #### 已同步的上游修复（1.5.1 → 1.12.0）
@@ -291,6 +325,7 @@ GKMD/
 ├── GKController.cs             # 单个虚拟控制器
 ├── GKUsbipBackendStatus.cs     # 传输状态快照 + filter 状态
 ├── GKProfile.cs / GKProfileBuilder.cs / ControllerProfile.cs
+├── GKAudioStreamOptions.cs / UsbAudioDescriptorBuilder.cs # 纯音频 UAC1 配置与描述符生成
 ├── HidDescriptorBuilder.cs / HidReportBuilder.cs
 ├── SharedMemoryIO.cs           # 进程内内存块 + 托管 event（无命名内核对象）
 ├── StaticProfileRegistry.cs    # 内建 profile（代码构造）

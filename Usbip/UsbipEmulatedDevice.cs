@@ -95,7 +95,7 @@ internal sealed class UsbipEmulatedDevice : IDisposable
     private readonly IntPtr _outputView;
     private readonly AutoResetEvent _outputEvent;
     private AutoResetEvent? _inputWaitEvent;
-    private readonly Thread _inputThread;
+    private readonly Thread? _inputThread;
     private volatile bool _stop;
     private int _disposed;
 
@@ -289,13 +289,27 @@ internal sealed class UsbipEmulatedDevice : IDisposable
         }
         Audio = hasAudioStream ? new UsbAudioEngine(profile, CompleteIsoOnWire) : null;
 
-        _inputThread = new Thread(InputPumpLoop)
+        // A pure-audio device has no interrupt-IN endpoint to carry input
+        // reports, so it needs no shared-memory input pump at all.
+        bool hasInterruptIn = false;
+        foreach (var ep in Descriptors.Endpoints.Values)
         {
-            IsBackground = true,
-            Name = $"GKUsbipInput_{index}",
-            Priority = ThreadPriority.AboveNormal,
-        };
-        _inputThread.Start();
+            if (ep.TransferType == 3 && (ep.Address & 0x80) != 0)
+            {
+                hasInterruptIn = true;
+                break;
+            }
+        }
+        if (hasInterruptIn)
+        {
+            _inputThread = new Thread(InputPumpLoop)
+            {
+                IsBackground = true,
+                Name = $"GKUsbipInput_{index}",
+                Priority = ThreadPriority.AboveNormal,
+            };
+            _inputThread.Start();
+        }
     }
 
     /// <summary>Claim this device for one connection. A second import
@@ -1566,7 +1580,15 @@ internal sealed class UsbipEmulatedDevice : IDisposable
             {
                 if (deviceToHost)
                 {
-                    Span<byte> freq = stackalloc byte[3] { 0x80, 0xBB, 0x00 }; // 48000, 3-byte UAC1 rate
+                    int rate = 48000;
+                    if (Audio != null && Audio.TryGetEndpointSampleRate((byte)(wIndex & 0xFF), out int configured))
+                        rate = configured;
+                    Span<byte> freq = stackalloc byte[3]
+                    {
+                        (byte)(rate & 0xFF),
+                        (byte)((rate >> 8) & 0xFF),
+                        (byte)((rate >> 16) & 0xFF),
+                    }; // 3-byte UAC1 little-endian rate
                     int n = Math.Min(freq.Length, wLength);
                     SendRetSubmitSpan(cmd.Seqnum, 0, n, freq[..n]);
                 }
@@ -2348,11 +2370,11 @@ internal sealed class UsbipEmulatedDevice : IDisposable
 
     /// <summary>Completion callback from the audio engine's pacing thread.
     /// Builds the isochronous RET_SUBMIT per the 0.9.8.0 receive rules.</summary>
-    private void CompleteIsoOnWire(UsbAudioEngine.PendingIso p, ReadOnlySpan<byte> inCompacted, int perPacketActual)
+    private void CompleteIsoOnWire(UsbAudioEngine.PendingIso p, ReadOnlySpan<byte> inCompacted, ReadOnlySpan<int> perPacketActuals)
     {
         var c = _connection;
         if (c == null) return;
-        try { c.SendRetSubmitIso(p, inCompacted, perPacketActual); } catch { }
+        try { c.SendRetSubmitIso(p, inCompacted, perPacketActuals); } catch { }
     }
 
     public void Dispose()
@@ -2366,7 +2388,7 @@ internal sealed class UsbipEmulatedDevice : IDisposable
         // host's detach releases the device first.
         _inputWaitEvent?.Set();
         Audio?.Dispose();
-        try { _inputThread.Join(600); } catch { }
+        if (_inputThread != null) try { _inputThread.Join(600); } catch { }
         // The event itself belongs to SharedMemoryIO's channel and is
         // disposed by DestroyController after this device is gone.
         _inputWaitEvent = null;
