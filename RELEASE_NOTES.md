@@ -1,8 +1,8 @@
 # Release notes
 
-## Unreleased — Pure-audio UAC1 USB devices
+## v4.13.0 — 2026-12-20 — Pure-audio UAC1 USB devices
 
-**English** | [简体中文](#unreleased--纯音频-uac1-usb-设备)
+**English** | [简体中文](#v4130--2026-12-20--纯音频-uac1-usb-设备)
 
 GKMD can now build and deploy pure-audio USB devices (no HID function) with
 configurable channel count, sample rate, bit depth, channel roles, bus speed and
@@ -34,15 +34,34 @@ UAC1 Feature Units.
   hard-coded 48 kHz; pure-audio devices with no interrupt-IN endpoint do not
   start the shared-memory input pump.
 
+### Artifacts
+
+| File | Size | Notes |
+| --- | --- | --- |
+| `GKMD-v4.13.0-windows-x64.zip` | 2,211,470 bytes | Windows x64: `GKMD.dll` (4,774,400 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-windows-arm64.zip` | 2,109,217 bytes | Windows ARM64: `GKMD.dll` (4,889,088 bytes, NativeAOT PE, embeds `usbip2_ude` + `usbip2_filter.sys`), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-linux-x64.zip` | 1,711,467 bytes | Linux x64: `libGKMD.so` (3,448,608 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-linux-arm64.zip` | 1,637,752 bytes | Linux ARM64: `libGKMD.so` (3,571,416 bytes, NativeAOT ELF, no driver payload), `gkmd.h`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` |
+
+SHA-256:
+
+- `GKMD-v4.13.0-windows-x64.zip`: `795B27F5F3B9E42F2738D54D2453840E4DB679BF90B747EEA7EE7C5224EE405E`
+- `GKMD-v4.13.0-windows-arm64.zip`: `54BD604DCD2C15F3FACAD3E885A70DCFBDA48CFB76BF966950B1FD22D067F262`
+- `GKMD-v4.13.0-linux-x64.zip`: `60FA1A24A4496A00CA09D78E7F673B6CBE5F109F8F2D6E71E85D4EBF67F21966`
+- `GKMD-v4.13.0-linux-arm64.zip`: `4B07B8E2C835A93BE8ACB98B5CC29D69D0CE61692265943EF0EA4063A1DB8959`
+
 ### Build / verify
 
-`dotnet build -c Release` for both `net10.0-windows` and `net10.0` completes with
-0 warnings and 0 errors. A smoke run validated descriptor generation and
-`UsbDescriptorSet` parsing, full-speed/high-speed endpoint parameters,
-`FromProfile` round-trips, UAC Feature Unit get/set behavior, capture packet
-pacing at 44.1 kHz, and output frame delivery.
+`dotnet build -c Release` for both `net10.0-windows` and `net10.0`, and all four
+`PackageRelease` builds, compile with 0 warnings and 0 errors. The Windows
+packages were built on Windows (x64 and ARM64); the Linux packages on WSL
+Ubuntu (Linux ARM64 with `-p:ObjCopyName=aarch64-linux-gnu-objcopy`). A smoke
+run validated descriptor generation and `UsbDescriptorSet` parsing,
+full-speed/high-speed endpoint parameters, `FromProfile` round-trips, UAC
+Feature Unit get/set behavior, capture packet pacing at 44.1 kHz, and output
+frame delivery.
 
-## Unreleased — 纯音频 UAC1 USB 设备
+## v4.13.0 — 2026-12-20 — 纯音频 UAC1 USB 设备
 
 GKMD 现在可以构造并部署纯音频 USB 设备（无 HID 功能），支持自定义声道数、
 采样率、位深、声道角色、总线速度以及 UAC1 Feature Unit。
@@ -70,12 +89,30 @@ GKMD 现在可以构造并部署纯音频 USB 设备（无 HID 功能），支�
   `SAMPLING_FREQ` 读取返回配置的流采样率，而不是硬编码的 48 kHz；没有中断 IN
   端点的纯音频设备不会启动共享内存输入泵。
 
+### 构建产物
+
+| 文件 | 大小 | 说明 |
+| --- | --- | --- |
+| `GKMD-v4.13.0-windows-x64.zip` | 2,211,470 字节 | Windows x64：`GKMD.dll`（4,774,400 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-windows-arm64.zip` | 2,109,217 字节 | Windows ARM64：`GKMD.dll`（4,889,088 字节，NativeAOT PE，内嵌 `usbip2_ude` + `usbip2_filter.sys`）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-linux-x64.zip` | 1,711,467 字节 | Linux x64：`libGKMD.so`（3,448,608 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| `GKMD-v4.13.0-linux-arm64.zip` | 1,637,752 字节 | Linux ARM64：`libGKMD.so`（3,571,416 字节，NativeAOT ELF，无驱动载荷）、`gkmd.h`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+
+SHA-256：
+
+- `GKMD-v4.13.0-windows-x64.zip`：`795B27F5F3B9E42F2738D54D2453840E4DB679BF90B747EEA7EE7C5224EE405E`
+- `GKMD-v4.13.0-windows-arm64.zip`：`54BD604DCD2C15F3FACAD3E885A70DCFBDA48CFB76BF966950B1FD22D067F262`
+- `GKMD-v4.13.0-linux-x64.zip`：`60FA1A24A4496A00CA09D78E7F673B6CBE5F109F8F2D6E71E85D4EBF67F21966`
+- `GKMD-v4.13.0-linux-arm64.zip`：`4B07B8E2C835A93BE8ACB98B5CC29D69D0CE61692265943EF0EA4063A1DB8959`
+
 ### 构建 / 验证
 
-`net10.0-windows` 与 `net10.0` 两个 TFM 的 `dotnet build -c Release` 均为
-0 warning / 0 error。冒烟测试验证了描述符生成与 `UsbDescriptorSet` 解析、
-全速/高速端点参数、`FromProfile` 往返、UAC Feature Unit 读写、44.1 kHz 采集
-包节拍以及输出帧投递。
+`net10.0-windows` 与 `net10.0` 两个 TFM 的 `dotnet build -c Release` 以及四个
+`PackageRelease` 构建均为 0 warning / 0 error。Windows 包在 Windows 上构建
+（x64 与 ARM64），Linux 包在 WSL Ubuntu 上构建（Linux ARM64 使用
+`-p:ObjCopyName=aarch64-linux-gnu-objcopy`）。冒烟测试验证了描述符生成与
+`UsbDescriptorSet` 解析、全速/高速端点参数、`FromProfile` 往返、UAC Feature
+Unit 读写、44.1 kHz 采集包节拍以及输出帧投递。
 
 ## v4.12.0 — 2026-12-05 — In-box usbip-win2 driver, root-hub filter, and transport management API
 

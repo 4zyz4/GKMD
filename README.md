@@ -151,7 +151,7 @@ GKMD instead keeps the probe-only policy, its own direct host-controller install
 | Resource logical names | `HIDMaestro.*` | `GKMD.Resources.*` |
 | Runtime identifiers | `Global\HIDMaestro*`, `HIDMAESTRO_TIMEOUT_SCALE`, `HKLM\SOFTWARE\HIDMaestro*` | `Global\GKMD*`, `GKMD_TIMEOUT_SCALE`, `HKLM\SOFTWARE\GKMD*` |
 | Two-phase build | Required (build the native UMDF2 driver, companion, SWD helper and OpenVR driver for x64/ARM64 first, then the SDK) | Not required; resources are fixed files |
-| Version | `2.4.2` | `4.12.0.0` (follows GKME) |
+| Version | `2.4.2` | `4.13.0.0` (follows GKME) |
 | AOT / trimming | `IsAotCompatible=true`; source-generated JSON, `LibraryImport`, AOT analyzers fail the build on warnings; ships NativeAOT-ready | `PublishAot=true`; every released artifact is native and exported through the `gkmd_*` C ABI; reflection-based `System.Text.Json` in `GKLayoutLoader.cs` is suppressed locally |
 | ARM64 | Driver and usbip payloads for x64 and ARM64 in one DLL; since 2.3.0 every profile runs on ARM64 through the USB/IP backend | Four NativeAOT builds; the Windows ARM64 build embeds only the ARM64 host controller package, and the payload is selected by OS architecture |
 | Host integration | Generic SDK | GKME compiles the sources into its own AOT image; consumers of the zip use the `gkmd_*` C ABI |
